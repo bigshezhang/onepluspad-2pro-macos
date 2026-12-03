@@ -215,6 +215,11 @@ paths = ["tests/image/test_seed_settings.py", "image/"]
 run = "python3 tests/image/test_seed_settings.py"
 
 [[test]]
+name = "image-persist-name"
+paths = ["tests/image/test_persist_name.py", "image/erhai-persist.sh"]
+run = "python3 tests/image/test_persist_name.py"
+
+[[test]]
 name = "installer"
 paths = ["tests/installer/test_install.py", "tools/installer/", "tools/installer-pack", "boot/installer/device", "boot/select/compose-coexist"]
 run = "python3 tests/installer/test_install.py"
