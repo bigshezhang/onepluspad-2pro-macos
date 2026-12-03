@@ -13,7 +13,7 @@ enum {
 };
 enum { kPianoCameraMemoryRaw = 0 };
 enum { kPianoCameraRear = 1, kPianoCameraFront = 2 };
-// Bayer order of the first two rows. SmartSens native readout uses RGGB.
+// Bayer order of the first two rows (the kext reports the sensors' order in each frame description).
 enum { kPianoCameraRGGB = 0, kPianoCameraGRBG = 1, kPianoCameraGBRG = 2, kPianoCameraBGGR = 3 };
 
 typedef struct {

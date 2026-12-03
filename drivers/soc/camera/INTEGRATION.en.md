@@ -35,7 +35,7 @@ Compilation uses the current XNU C++ recipe, arm64e, and `-Wframe-larger-than=61
 
 DMA uses managed, physically contiguous memory, checking every page with `pmap_valid_address`. Memory can be reserved at startup without camera MMIO. This implementation does not map the `camera`/`camera-2` reserved ranges directly and needs no new reserved-memory entry. ISP runs in userspace; the kernel performs no floating-point processing.
 
-Production needs no `piano-camera` argument: the published service waits for client requests. Explicit `piano-camera=1` runs a read-only survey, `=2` powers sensors to read IDs, `=3` performs bounded RAW capture, and `=5` surveys before serving clients. Output is native RGGB with black level 64; the userspace ISP rotates it 180 degrees. `piano-camera-full=1` selects full readout, otherwise binning is used. Test patterns are unimplemented and explicit requests fail rather than returning scene frames as patterns.
+Production needs no `piano-camera` argument: the published service waits for client requests. Explicit `piano-camera=1` runs a read-only survey, `=2` powers sensors to read IDs, `=3` performs bounded RAW capture, and `=5` surveys before serving clients. Output is native BGGR with black level 64; the userspace ISP rotates it 180 degrees. `piano-camera-full=1` selects full readout, otherwise binning is used. Test patterns are unimplemented and explicit requests fail rather than returning scene frames as patterns.
 
 ## Dedicated app and CLI
 

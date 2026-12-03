@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "SmartSens.h"
 #include "CameraPreview.h"
+#include "CameraLease.h"
 #include <cassert>
 #include <cstdio>
 #include <map>
@@ -99,10 +100,29 @@ void ispTests() {
         assert(bgra[0]>bgra[12]);
     }
 }
+// The sensors' colour filter is BGGR (CameraLease.h). A red patch and a blue patch read through
+// that filter must stay red and blue under the order the kext reports, and swap under RGGB.
+static void colourTests() {
+    constexpr unsigned w=16,h=4,stride=20;
+    static_assert(pianocamera::kSensorBayer==kPianoCameraBGGR);
+    uint8_t raw[h*stride]={},rgb[8*2*3],bgra[8*2*4]; float work[8*2*3]; PianoIspStats st{};
+    for (unsigned y=0;y<h;++y) for (unsigned x=0;x<w;++x) {
+        const unsigned channel=pianoBayerChannel(kPianoCameraBGGR,y%2,x%2);   // the physical filter
+        static const unsigned red[3]={600,150,120}, blue[3]={120,170,600};
+        const unsigned value=64+(x<8 ? red : blue)[channel];
+        auto *g=raw+y*stride+x/4*5;
+        g[x%4]=value>>2; g[4]=uint8_t((g[4]&~(3u<<(2*(x%4))))|((value&3)<<(2*(x%4))));
+    }
+    assert(!erhaiPreview(raw,w,h,stride,pianocamera::kSensorBayer,64,1,work,rgb,bgra,&st));
+    assert(rgb[0]>rgb[2]+40 && rgb[7*3+2]>rgb[7*3]+40);           // left red, right blue (before the rotation)
+    assert(bgra[2]<bgra[0] && bgra[7*4+2]>bgra[7*4]);             // rotated 180 degrees into BGRA: blue first, red last
+    assert(!erhaiPreview(raw,w,h,stride,kPianoCameraRGGB,64,1,work,rgb,bgra,&st));
+    assert(rgb[0]<rgb[2] && rgb[7*3+2]<rgb[7*3]);                 // the old report swaps them
+}
 int main() {
     assert(phyTimerRcg(4)==0x10084 && phyTimerBranch(4)==0x1009c && phyBranch(4)==0x100a0);
     assert(phyTimerRcg(5)==0x100a4 && phyTimerBranch(5)==0x100bc && phyBranch(5)==0x100c0);
     assert(bayer(false,false)==0 && bayer(true,false)==1 && bayer(false,true)==2 && bayer(true,true)==3);
-    sensorTests(Sensor::rear,rear); sensorTests(Sensor::front,front); ispTests();
-    puts("camera_sensor_host: sensor sequencing, failure cleanup, shared rails, tables, controls and ISP passed");
+    sensorTests(Sensor::rear,rear); sensorTests(Sensor::front,front); ispTests(); colourTests();
+    puts("camera_sensor_host: sensor sequencing, failure cleanup, shared rails, tables, controls, ISP and colour order passed");
 }

@@ -79,7 +79,7 @@ public:
                io.write(board.address, sensor == Sensor::rear ? 0x3e09u : 0x3e08u, 1, coarse[stage]) &&
                io.write(board.address, 0x3e07, 1, (gain >> stage) >> 3);
     }
-    // Native RGGB output; user-space ISP rotates the finished image by 180 degrees.
+    // Native BGGR output (CameraLease.h kSensorBayer); user-space ISP rotates the finished image by 180 degrees.
     bool configure(bool bin = true) {
         if (!powered || streaming) return false;
         configured = false;

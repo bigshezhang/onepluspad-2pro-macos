@@ -35,7 +35,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 
 DMA 使用受管、物理连续的内存，每页检查 `pmap_valid_address`；启动时可预留内存，但不触碰相机 MMIO。当前实现不直接映射 board.toml 的 `camera`/`camera-2` 保留区，不需要新增保留内存条目。ISP 在用户态执行，内核不使用浮点。
 
-正常生产启动不必加 `piano-camera` 参数：服务发布后等待客户端请求。`piano-camera=1` 明确运行只读 survey；`=2` 运行上电读 ID；`=3` 运行有界 RAW 抓帧；`=5` 明确运行 survey 后提供客户端服务。默认 native RGGB，黑电平 64，用户态 ISP 完成 180° 旋转。`piano-camera-full=1` 选择全尺寸，否则使用 binning。彩条模式未实现，显式请求会拒绝，不会把场景帧伪装成彩条。
+正常生产启动不必加 `piano-camera` 参数：服务发布后等待客户端请求。`piano-camera=1` 明确运行只读 survey；`=2` 运行上电读 ID；`=3` 运行有界 RAW 抓帧；`=5` 明确运行 survey 后提供客户端服务。默认 native BGGR，黑电平 64，用户态 ISP 完成 180° 旋转。`piano-camera-full=1` 选择全尺寸，否则使用 binning。彩条模式未实现，显式请求会拒绝，不会把场景帧伪装成彩条。
 
 ## 专用 App 与 CLI
 

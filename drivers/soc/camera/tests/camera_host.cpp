@@ -1119,7 +1119,7 @@ struct TestOps {
     state[0]=slotReady;
     const unsigned slot=leaseOldest(state,frames); CHECK(slot==0);
     const auto &f=frames[slot];
-    CHECK(f.bytes==payload.size() && f.stride*f.height==f.bytes && f.bayer==kPianoCameraRGGB && f.black==64);
+    CHECK(f.bytes==payload.size() && f.stride*f.height==f.bytes && f.bayer==kPianoCameraBGGR && f.black==64);
     CHECK(pianoRaw10(payload.data(),0)>f.black);
     CHECK(releaseLease(state,frames,{2,slot,seq}));
     ++liveFrames;
@@ -1287,7 +1287,7 @@ static void testStream(bool front, bool live, bool full=false) {
   else if (!r.ops.kept.empty()) {
     const size_t pixels=size_t(res.width/2)*(res.height/2);
     std::vector<float> work(pixels*3); std::vector<uint8_t> rgb(pixels*3),bgra(pixels*4); PianoIspStats st{};
-    CHECK(erhaiPreview(r.ops.kept.data(),res.width,res.height,res.stats.stride,kPianoCameraRGGB,64,1,
+    CHECK(erhaiPreview(r.ops.kept.data(),res.width,res.height,res.stats.stride,kSensorBayer,64,1,
                       work.data(),rgb.data(),bgra.data(),&st)==0);
     CHECK(st.width==res.width/2 && st.height==res.height/2 && bgra[3]==255 && bgra[0]>0);
     CHECK(abs(int(bgra[0])-int(bgra[1]))<8 && abs(int(bgra[1])-int(bgra[2]))<8);

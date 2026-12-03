@@ -1076,7 +1076,7 @@ void fillInfo(const StreamResult &r)
   i.width = r.width;
   i.height = r.height;
   i.stride = r.stats.stride;
-  i.bayer = kPianoCameraRGGB;
+  i.bayer = kSensorBayer;
   i.black = kRawBlack;
   i.bytes = i.status ? 0 : gKept;
   i.exposure = r.exposure;
