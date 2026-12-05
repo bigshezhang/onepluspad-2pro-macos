@@ -46,6 +46,7 @@ extern const uint8_t verified_root_key[];
 #include <stdarg.h>
 #include <PianoPowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include "Erhai.h"
+#include "UfsSleepClocks.h"
 #include "RootDiagnostics.h"
 #include "RootUnmap.h"
 #include "TransferPoll.h"
@@ -438,6 +439,9 @@ static void hostPowerPanic (const char *text)
   IOSleep (200);
   panic ("NativeUfs: %s", text);
 }
+static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount);
+static bool hostPowerRestoreClocks (const char **why);
+static bool hostPowerClocksUp (void);
 #include "RootPower.h"
 #endif
 
@@ -2082,16 +2086,53 @@ static uint32_t gCancels = 0, gCancelRefusals = 0;
 static uint32_t gAbortTest = 0;
 static volatile int gPowerJoin = 0;   // 0 root start still running, 1 joined, -1 not taking part
 static NativeUfs *gPowerOwner = nullptr;
-// UEFI's UFS clocks and power domains, read only, for the log: NativeUfs holds none of them and never writes GCC (GccUfs.h).
+// UFS GCC branch clock page (gated/restored inside Hibern8 via UfsSleepClocks.h; GDSCs remain untouched, read-only for the log).
 static OSSharedPtr<IOMemoryMap> gPowerGccMap, gPowerPhyGdscMap;
 static uintptr_t gPowerGcc = 0, gPowerPhyGdsc = 0;
+static ufs_sleep_clocks::State gPowerClockState;
+
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+static void ufsMmioWrite (uintptr_t base, uint32_t off, uint32_t v)
+{
+  __asm__ volatile ("dsb sy" ::: "memory");
+  write32 (base, off, v);
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
+static ufs_sleep_clocks::Io hostPowerClockIo (void)
+{
+  return {
+    nullptr, gPowerGcc != 0,
+    [] (void *, uint32_t off) { return read32 (gPowerGcc, off); },
+    [] (void *, uint32_t off, uint32_t v) { ufsMmioWrite (gPowerGcc, off, v); },
+    [] (void *, uint32_t us) { IODelay (us); },
+  };
+}
+static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount)
+{
+  const bool ok = ufs_sleep_clocks::gate (hostPowerClockIo (), gPowerClockState, why);
+  *gatedCount = ok ? ufs_sleep_clocks::gatedCount (gPowerClockState) : 0;
+  if (!ok) IOLog ("NativeUfs: clock gate failed on %s (reg=%08x): %s\n", gPowerClockState.failedName, gPowerClockState.failedReg, why && *why ? *why : "error");
+  return ok;
+}
+static bool hostPowerRestoreClocks (const char **why)
+{
+  const bool ok = ufs_sleep_clocks::ungate (hostPowerClockIo (), gPowerClockState, why);
+  if (!ok) IOLog ("NativeUfs: clock restore failed on %s (reg=%08x): %s\n", gPowerClockState.failedName, gPowerClockState.failedReg, why && *why ? *why : "error");
+  return ok;
+}
+static bool hostPowerClocksUp (void)
+{
+  return !gPowerClockState.active && !gPowerClockState.gatedMask;
+}
+#endif
 
 static void powerClockLine (const char *when)
 {
   if (!gPowerGcc) return;
   const auto r = [] (unsigned offset) { return read32 (gPowerGcc, offset - 0x77000); };
-  IOLog ("NativeUfs: %s: UFS clocks and GDSCs as UEFI left them (NativeUfs holds no vote to drop): GDSC %08x, PHY GDSC %08x, AXI %08x, "
-         "AHB %08x, UniPro %08x, ICE %08x, TX symbol 0 %08x, RX symbol 0/1 %08x/%08x, PHY aux %08x, aggre AXI %08x\n", when,
+  IOLog ("NativeUfs: %s: UFS clocks/GDSCs (gated %u): GDSC %08x, PHY GDSC %08x, AXI %08x, AHB %08x, UniPro %08x, "
+         "ICE %08x, TX symbol 0 %08x, RX symbol 0/1 %08x/%08x, PHY aux %08x, aggre AXI %08x\n", when,
+         ufs_sleep_clocks::gatedCount (gPowerClockState),
          r (GCC_UFS_PHY_GDSCR), gPowerPhyGdsc ? read32 (gPowerPhyGdsc, 0) : 0, r (GCC_UFS_PHY_AXI_ENABLE), r (GCC_UFS_PHY_AHB_ENABLE),
          r (GCC_UFS_PHY_UNIPRO_CORE_ENABLE), r (GCC_UFS_PHY_ICE_CORE_ENABLE), r (GCC_UFS_PHY_TX_SYMBOL0_ENABLE),
          r (GCC_UFS_PHY_RX_SYMBOL0_ENABLE), r (GCC_UFS_PHY_RX_SYMBOL1_ENABLE), r (GCC_UFS_PHY_PHY_AUX_ENABLE),

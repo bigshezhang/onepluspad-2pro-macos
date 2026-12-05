@@ -15,6 +15,7 @@
 
 #define GCC_UFS_PHY_GDSCR             0x77004
 #define GCC_UFS_MEM_PHY_GDSCR         0x9e000
+#define GCC_UFS_PAGE_OFFSET           (GCC_UFS_PHY_GDSCR & ~0xfffU)
 
 #define GCC_UFS_PHY_AXI_ENABLE        0x77018
 #define GCC_UFS_PHY_AHB_ENABLE        0x77028
