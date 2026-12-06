@@ -441,6 +441,7 @@ void drainInject() {
 }
 void releaseInput() {
     session.keys.release();sendKeys();
+    if (devices[1]) devices[1]->pad.palm.resetAll();
     releaseTouch();
 }
 void removeHids() {
@@ -561,6 +562,7 @@ void frame(const uint8_t *f) {
         if (!session.keys.applyKeyboard(d, session.hallClosed)) return;
         ++session.keyPackets;
         sendKeys();
+        if (devices[1]) devices[1]->pad.noteKeyboard(d, erhaiuart::milliseconds());
     } else if(cmd==2 && n>=4) {
         if (!session.keys.applyConsumer(d, session.hallClosed)) return;
         ++session.keyPackets;
@@ -568,7 +570,7 @@ void frame(const uint8_t *f) {
     } else if(cmd==3) {
         if (!touchEnabled()) {++session.touchOffline; return;}
         auto publish = [](const erhaiwire::Contacts &next) {
-            devices[1]->pad.publish(next, deliverTouch);
+            devices[1]->pad.publishFiltered(next, surface, erhaiuart::milliseconds(), deliverTouch);
         };
         if (devices[1]->pad.raw.update(d, n, publish)) ++session.touchPackets;
         else {
