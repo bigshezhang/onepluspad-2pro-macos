@@ -501,6 +501,211 @@ static void test_end_to_end_suspend_prepare(void)
 		assert(m.regs[piano_rsc_treg(t, PIANO_RSC_T_EN) >> 2] == 0u);
 }
 
+static void test_all_arc_parse_and_power_order(void)
+{
+	/* Build cmd-db with 12 SM8750 *.lvl ARCs + 3 non-level entries (*.tmr / *.e) + 10 BCMs */
+	struct mock_cmddb db_mem;
+	memset(&db_mem, 0, sizeof(db_mem));
+	put32(db_mem.buf, 0u, 1u);
+	put32(db_mem.buf, 4u, PIANO_CMDDB_MAGIC);
+	static const struct { const char *name; uint32_t addr; } arcs[15] = {
+		{"cx.lvl", 0x30000u},   {"cx.tmr", 0x30004u},   {"mx.lvl", 0x30010u},
+		{"ebi.lvl", 0x30020u},  {"ebi.tmr", 0x30024u},  {"lcx.lvl", 0x30030u},
+		{"lmx.lvl", 0x30040u},  {"gfx.lvl", 0x30050u},  {"mmcx.lvl", 0x30060u},
+		{"mss.lvl", 0x30070u},  {"gmxc.lvl", 0x30080u}, {"nsp.lvl", 0x30090u},
+		{"mxc.lvl", 0x300a0u},  {"xo.lvl", 0x300b0u},   {"arc.e", 0x300b4u},
+	};
+	put16(db_mem.buf, 8u, PIANO_SLV_ARC);
+	put16(db_mem.buf, 10u, 0u);
+	put16(db_mem.buf, 12u, 0x800u);
+	put16(db_mem.buf, 14u, 15u);
+	for (unsigned i = 0; i < 15u; i++) {
+		uint32_t e = PIANO_CMDDB_DATA + i * 24u;
+		memcpy(db_mem.buf + e, arcs[i].name, strlen(arcs[i].name));
+		put32(db_mem.buf, e + 16u, arcs[i].addr);
+	}
+	static const struct { const char *name; uint32_t addr; uint8_t vcd; } bcms[10] = {
+		{"MC0", 0x50000u, 0u},  {"SH0", 0x50004u, 1u}, {"SH1", 0x50008u, 1u},
+		{"SN0", 0x50010u, 3u},  {"SN2", 0x50018u, 3u}, {"MM0", 0x50028u, 4u},
+		{"CN0", 0x50030u, 5u},  {"QUP1", 0x50044u, 8u}, {"QUP2", 0x50048u, 8u},
+		{"ACV", 0x50068u, 13u},
+	};
+	put16(db_mem.buf, 24u, PIANO_SLV_BCM);
+	put16(db_mem.buf, 26u, 0x200u);
+	put16(db_mem.buf, 28u, 0x900u);
+	put16(db_mem.buf, 30u, 10u);
+	for (unsigned i = 0; i < 10u; i++) {
+		uint32_t e = PIANO_CMDDB_DATA + 0x200u + i * 24u;
+		memcpy(db_mem.buf + e, bcms[i].name, strlen(bcms[i].name));
+		put32(db_mem.buf, e + 16u, bcms[i].addr);
+		put16(db_mem.buf, e + 20u, 8u);
+		put16(db_mem.buf, e + 22u, (uint16_t)(i * 8u));
+		db_mem.buf[PIANO_CMDDB_DATA + 0x900u + i * 8u + 6u] = bcms[i].vcd;
+	}
+	struct piano_rsc_io db_io = { .ctx = &db_mem, .rd32 = cmddb_rd32 };
+	struct piano_cmd_db_info db;
+	assert(piano_cmd_db_parse(&db_io, sizeof(db_mem.buf), &db) == 0);
+	/* Must capture all 12 *.lvl ARCs and filter out cx.tmr, ebi.tmr, arc.e */
+	assert(db.arc_count == 12u && db.cx_addr == 0x30000u && db.mx_addr == 0x30010u && db.bcm_count == 10u);
+
+	struct mock_rsc m;
+	rsc_init_v3(&m);
+	for (unsigned i = 0; i < 10u; i++) rsc_set_vote(&m, bcms[i].addr, 0x20004001u + i);
+	/* 10 non-zero ARCs (cx/mx + mmcx/ebi/xo/mxc/lcx/lmx/gmxc/gfx) -> 10 ARCs + 10 BCMs = 20 cmds (> 16 spillover!) */
+	rsc_set_vote(&m, 0x30000u, 0x6u); /* cx */
+	rsc_set_vote(&m, 0x30010u, 0x6u); /* mx */
+	rsc_set_vote(&m, 0x30020u, 0x3u); /* ebi */
+	rsc_set_vote(&m, 0x30030u, 0x4u); /* lcx */
+	rsc_set_vote(&m, 0x30040u, 0x5u); /* lmx */
+	rsc_set_vote(&m, 0x30050u, 0x2u); /* gfx */
+	rsc_set_vote(&m, 0x30060u, 0x7u); /* mmcx */
+	rsc_set_vote(&m, 0x30080u, 0x4u); /* gmxc */
+	rsc_set_vote(&m, 0x300a0u, 0x8u); /* mxc */
+	rsc_set_vote(&m, 0x300b0u, 0x3u); /* xo */
+	struct piano_rsc_io io = { .ctx = &m, .rd32 = rsc_rd32, .wr32 = rsc_wr32, .delay_us = rsc_delay };
+	struct piano_rsc_run run;
+
+	/* 1a. Explicit arc_mask=0: pure observation-only (scans all 10 held ARCs, withdraws 0 ARCs + 10 BCMs) */
+	assert(piano_rsc_suspend_prepare_ex(&io, &db, 0xffffffffu, 0u, 2u, &run) == 0);
+	assert(run.programmed && run.arc_held == 10u && run.arc_sel == 0u && run.sleep_n == 10u && run.wake_n == 10u);
+	for (unsigned i = 0; i < 10u; i++) {
+		assert((m.regs[piano_rsc_creg(3u, PIANO_RSC_C_ADDR, i) >> 2] >> 16) == PIANO_SLV_BCM);
+		assert((m.regs[piano_rsc_creg(5u, PIANO_RSC_C_ADDR, i) >> 2] >> 16) == PIANO_SLV_BCM);
+	}
+	assert(piano_rsc_invalidate(&io, NULL) == 0u);
+
+	/* 1b. Default arc_mask=PIANO_RSC_ARC_DEFAULT_MASK (0x3): scans all 10 held ARCs, withdraws only cx+mx */
+	assert(piano_rsc_suspend_prepare_ex(&io, &db, 0xffffffffu, PIANO_RSC_ARC_DEFAULT_MASK, 2u, &run) == 0);
+	assert(run.programmed && run.arc_held == 10u && run.arc_sel == 2u && run.sleep_n == 12u && run.wake_n == 12u);
+	assert(m.regs[piano_rsc_creg(5u, PIANO_RSC_C_ADDR, 0u) >> 2] == 0x30010u); /* mx */
+	assert(m.regs[piano_rsc_creg(5u, PIANO_RSC_C_ADDR, 1u) >> 2] == 0x30000u); /* cx */
+	assert(piano_rsc_invalidate(&io, NULL) == 0u);
+
+	/* 2. Full arc_mask=0xffffffff: 20 commands across TCS3+4 (sleep) and TCS5+6 (wake) */
+	assert(piano_rsc_suspend_prepare_ex(&io, &db, 0xffffffffu, 0xffffffffu, 2u, &run) == 0);
+	assert(run.programmed && run.arc_held == 10u && run.arc_sel == 10u && run.sleep_n == 20u && run.wake_n == 20u);
+	assert(m.regs[piano_rsc_treg(3u, PIANO_RSC_T_EN) >> 2] == 0xFFFFu);
+	assert(m.regs[piano_rsc_treg(4u, PIANO_RSC_T_EN) >> 2] == 0x000Fu);
+	assert(m.regs[piano_rsc_treg(5u, PIANO_RSC_T_EN) >> 2] == 0xFFFFu);
+	assert(m.regs[piano_rsc_treg(6u, PIANO_RSC_T_EN) >> 2] == 0x000Fu);
+	/* Verify exact WAKE power-rail order in TCS5 slots 0..9: xo -> mx,lmx,gmxc,mxc -> cx,lcx -> mmcx -> ebi -> gfx */
+	static const uint32_t want_wake_arc[10] = {
+		0x300b0u, /* xo (rank 0) */
+		0x30010u, 0x30040u, 0x30080u, 0x300a0u, /* mx, lmx, gmxc, mxc (rank 1, addr order) */
+		0x30000u, 0x30030u, /* cx, lcx (rank 2) */
+		0x30060u, /* mmcx (rank 3) */
+		0x30020u, /* ebi (rank 4) */
+		0x30050u, /* gfx (rank 5) */
+	};
+	for (unsigned i = 0; i < 10u; i++) {
+		assert(m.regs[piano_rsc_creg(5u, PIANO_RSC_C_ADDR, i) >> 2] == want_wake_arc[i]);
+		assert(m.regs[piano_rsc_creg(5u, PIANO_RSC_C_MSG, i) >> 2] == PIANO_RSC_MSG_WR_R);
+	}
+	/* Wake TCS5 slot 15 (spillover boundary) MUST have COMMIT + WAIT_FOR_CMPL */
+	assert((m.regs[piano_rsc_creg(5u, PIANO_RSC_C_DATA, 15u) >> 2] & PIANO_RSC_COMMIT) != 0u);
+	assert((m.regs[piano_rsc_treg(5u, PIANO_RSC_T_WAIT) >> 2] & (1u << 15)) != 0u);
+	/* Verify exact SLEEP reverse power-rail order in TCS3 slots 10..15 + TCS4 slots 0..3: gfx -> ebi -> ... -> xo */
+	for (unsigned i = 0; i < 10u; i++) {
+		unsigned pos = 10u + i;
+		uint32_t tcs = (pos < 16u) ? 3u : 4u, slot = pos % 16u;
+		assert(m.regs[piano_rsc_creg(tcs, PIANO_RSC_C_ADDR, slot) >> 2] == want_wake_arc[9u - i]);
+		assert(m.regs[piano_rsc_creg(tcs, PIANO_RSC_C_DATA, slot) >> 2] == 0u);
+		assert(m.regs[piano_rsc_creg(tcs, PIANO_RSC_C_MSG, slot) >> 2] == PIANO_RSC_MSG_WR);
+	}
+	assert(piano_rsc_invalidate(&io, NULL) == 0u);
+
+	/* 3. Selective arc_mask = mmcx|ebi|xo (bits 2,3,4 = 0x1c) -> only those 3 in xo->mmcx->ebi wake order */
+	assert(piano_rsc_suspend_prepare_ex(&io, &db, 0xffffffffu, 0x1cu, 2u, &run) == 0);
+	assert(run.programmed && run.arc_held == 10u && run.arc_sel == 3u && run.wake_n == 13u);
+	assert(m.regs[piano_rsc_creg(5u, PIANO_RSC_C_ADDR, 0u) >> 2] == 0x300b0u); /* xo */
+	assert(m.regs[piano_rsc_creg(5u, PIANO_RSC_C_ADDR, 1u) >> 2] == 0x30060u); /* mmcx */
+	assert(m.regs[piano_rsc_creg(5u, PIANO_RSC_C_ADDR, 2u) >> 2] == 0x30020u); /* ebi */
+	assert(m.regs[piano_rsc_creg(3u, PIANO_RSC_C_ADDR, 10u) >> 2] == 0x30020u); /* ebi first off */
+	assert(m.regs[piano_rsc_creg(3u, PIANO_RSC_C_ADDR, 11u) >> 2] == 0x30060u); /* mmcx */
+	assert(m.regs[piano_rsc_creg(3u, PIANO_RSC_C_ADDR, 12u) >> 2] == 0x300b0u); /* xo last off */
+	assert(piano_rsc_invalidate(&io, NULL) == 0u);
+
+	/* 4. Reject duplicate / invalid ARC entries */
+	struct piano_rsc_inputs bad = { .mode = 2u, .ncmd = 16u, .arc_count = 2u,
+		.arc_addr = { 0x30060u, 0x30060u }, .arc_lvl = { 1u, 2u }, .arc_rank = { 3u, 3u } };
+	struct piano_rsc_plan plan;
+	assert(piano_rsc_plan_build(&bad, &plan) == -22);
+	bad.arc_addr[1] = 0x30061u;
+	assert(piano_rsc_plan_build(&bad, &plan) == -22);
+	bad.arc_addr[1] = 0x30020u; bad.arc_lvl[1] = 0x100u;
+	assert(piano_rsc_plan_build(&bad, &plan) == -22);
+}
+
+/* ---- Mock 2 MiB SMEM for master sleep_stats (apss 631 uncached + adsp 606 cached) ---- */
+static uint8_t g_mock_smem[PIANO_SMEM_SIZE];
+static uint32_t smem_rd32(void *c, uint32_t off)
+{
+	const uint8_t *buf = (const uint8_t *)c;
+	assert((off & 3u) == 0u && off + 4u <= PIANO_SMEM_SIZE);
+	uint32_t v; memcpy(&v, buf + off, 4u); return v;
+}
+
+static void test_smem_master_stats(void)
+{
+	memset(g_mock_smem, 0, sizeof(g_mock_smem));
+	/* TOC at 0x1FF000: magic, version=1, num_entries=2 */
+	put32(g_mock_smem, PIANO_SMEM_TOC, PIANO_SMEM_TOC_MAGIC);
+	put32(g_mock_smem, PIANO_SMEM_TOC + 4u, 1u);
+	put32(g_mock_smem, PIANO_SMEM_TOC + 8u, 2u);
+
+	/* Partition 0: global (0xFFFE, 0xFFFE) at 0x1000, size 0x1000, cacheline 64, uncached item 631 (apss) */
+	put32(g_mock_smem, PIANO_SMEM_TOC + 32u + 0u, 0x1000u);
+	put32(g_mock_smem, PIANO_SMEM_TOC + 32u + 4u, 0x1000u);
+	put32(g_mock_smem, PIANO_SMEM_TOC + 32u + 12u, 0xFFFEFFFEu);
+	put32(g_mock_smem, PIANO_SMEM_TOC + 32u + 16u, 64u);
+	put32(g_mock_smem, 0x1000u, PIANO_SMEM_PRT_MAGIC);
+	put32(g_mock_smem, 0x1004u, 0xFFFEFFFEu);
+	put32(g_mock_smem, 0x1008u, 0x1000u);
+	put32(g_mock_smem, 0x100Cu, 32u + 16u + 32u); /* free_uncached */
+	put32(g_mock_smem, 0x1010u, 0x1000u);         /* free_cached */
+	put32(g_mock_smem, 0x1020u, (631u << 16) | 0xA5A5u);
+	put32(g_mock_smem, 0x1024u, 32u);
+	put32(g_mock_smem, 0x1030u + 4u, 293u);       /* count = 293 */
+	put32(g_mock_smem, 0x1030u + 8u, 1000u);      /* entered = 1000 */
+	put32(g_mock_smem, 0x1030u + 16u, 2000u);     /* exited = 2000 (out) */
+	put32(g_mock_smem, 0x1030u + 24u, 549128258u);
+
+	/* Partition 1: APPS-ADSP (host0=2, host1=0 swapped) at 0x2000, size 0x1000, cacheline 64, cached item 606 */
+	put32(g_mock_smem, PIANO_SMEM_TOC + 32u + 48u + 0u, 0x2000u);
+	put32(g_mock_smem, PIANO_SMEM_TOC + 32u + 48u + 4u, 0x1000u);
+	put32(g_mock_smem, PIANO_SMEM_TOC + 32u + 48u + 12u, (0u << 16) | 2u);
+	put32(g_mock_smem, PIANO_SMEM_TOC + 32u + 48u + 16u, 64u);
+	put32(g_mock_smem, 0x2000u, PIANO_SMEM_PRT_MAGIC);
+	put32(g_mock_smem, 0x2004u, (0u << 16) | 2u);
+	put32(g_mock_smem, 0x2008u, 0x1000u);
+	put32(g_mock_smem, 0x200Cu, 32u);
+	put32(g_mock_smem, 0x2010u, 0x1000u - 64u - 64u); /* free_cached below cached entry */
+	/* Cached header at 0x2000 + (0x1000 - 64) = 0x2FC0, data size 64 at 0x2F80 */
+	put32(g_mock_smem, 0x2FC0u, (606u << 16) | 0xA5A5u);
+	put32(g_mock_smem, 0x2FC4u, 64u);
+	put32(g_mock_smem, 0x2F80u + 4u, 470u);       /* count = 470 */
+	put32(g_mock_smem, 0x2F80u + 8u, 5000u);      /* entered = 5000 (currently IN sleep!) */
+	put32(g_mock_smem, 0x2F80u + 16u, 4000u);     /* exited = 4000 < entered */
+	put32(g_mock_smem, 0x2F80u + 24u, 100000u);
+
+	struct piano_rsc_io sio = { .ctx = g_mock_smem, .rd32 = smem_rd32 };
+	uint32_t ap_off = piano_smem_find_item(&sio, PIANO_SMEM_SIZE, PIANO_SMEM_GLOBAL, PIANO_SMEM_GLOBAL, false, PIANO_SMEM_ITEM_APSS, 32u);
+	uint32_t ad_off = piano_smem_find_item(&sio, PIANO_SMEM_SIZE, 0u, PIANO_SMEM_PID_ADSP, true, PIANO_SMEM_ITEM_ADSP, 32u);
+	assert(ap_off == 0x1030u && ad_off == 0x2F80u);
+
+	struct piano_smem_stat ap = piano_smem_read_stat(&sio, PIANO_SMEM_SIZE, ap_off, 9000u);
+	struct piano_smem_stat ad = piano_smem_read_stat(&sio, PIANO_SMEM_SIZE, ad_off, 9000u);
+	assert(ap.ok && ap.count == 293u && ap.acc == 549128258ULL);
+	/* ad is currently IN sleep (ent=5000 > ext=4000), so now=9000 adds +4000 ticks */
+	assert(ad.ok && ad.count == 470u && ad.acc == 104000ULL);
+
+	/* Corrupt TOC magic / out-of-bounds offset / bad item magic fail safely */
+	assert(!piano_smem_read_stat(&sio, PIANO_SMEM_SIZE, PIANO_SMEM_SIZE - 16u, 0u).ok);
+	assert(!piano_smem_read_stat(&sio, PIANO_SMEM_SIZE, 0x1032u, 0u).ok);
+	put32(g_mock_smem, PIANO_SMEM_TOC, 0xBAD00000u);
+	assert(piano_smem_find_item(&sio, PIANO_SMEM_SIZE, PIANO_SMEM_GLOBAL, PIANO_SMEM_GLOBAL, false, PIANO_SMEM_ITEM_APSS, 32u) == 0u);
+}
+
 int main(void)
 {
 	test_llcc_or_reservation();
@@ -508,6 +713,8 @@ int main(void)
 	test_plan_vcd_and_spillover();
 	test_active_read_and_program_rollback();
 	test_end_to_end_suspend_prepare();
-	printf("kernel-rsc-sleep: all 5 host test suites passed\n");
+	test_all_arc_parse_and_power_order();
+	test_smem_master_stats();
+	printf("kernel-rsc-sleep: all 7 host test suites passed\n");
 	return 0;
 }
