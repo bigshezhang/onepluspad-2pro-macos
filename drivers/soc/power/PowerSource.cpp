@@ -23,6 +23,7 @@ class AppleSmartBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(AppleSmartBattery)
     AppleSmartBatteryPack *pack = nullptr;
     erhaipower::Reserve reserveState;
+    erhaipower::TelemetryFilter smoother;
     erhaipower::ReserveView reported = {true, false, false, 65535};
     void property(const char *name, OSObject *value) {
         const OSSymbol *key = OSSymbol::withCString(name);
@@ -74,6 +75,9 @@ public:
         const bool online = p.online;
         const int64_t net = -(int64_t)v[PbmCurrent];
         const bool charging = p.charging;
+        const auto sm = smoother.update(p, now);
+        p.toEmpty = sm.toEmpty;
+        p.toFull = sm.toFull;
         setBatteryInstalled(v[PbmPresent] != 0);
         const auto r = erhaipower::reserve(reserveState, p, now);
         setExternalConnected(r.external);
@@ -90,8 +94,9 @@ public:
         setCurrentCapacity((unsigned)p.percent);
         setMaxCapacity(100);
         setVoltage(v[PbmVoltage] / 1000);
-        setAmperage((int)(net / 1000));
+        setAmperage(sm.avgMa);
         number("InstantAmperage", net / 1000);
+        number(kIOPMPSInvalidWakeSecondsKey, 30);
         number("Temperature", v[PbmTemperature]);
         if (OSDictionary *batteryData = OSDictionary::withCapacity(3)) {
             adapterNumber(batteryData, "Temperature", (uint32_t)v[PbmTemperature]);
@@ -130,6 +135,7 @@ public:
             if (IOPMrootDomain *root = getPMRootDomain()) root->receivePowerNotification(kIOPMPowerEmergency);
     }
     void stale() {
+        smoother = {};
         property("TelemetryValid", kOSBooleanFalse);
         adapter({});
         updateStatus();
