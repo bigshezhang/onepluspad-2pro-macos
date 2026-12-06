@@ -4,9 +4,10 @@
 // Software AppleKeyStore service adapted from UniXNU/AppleKeyStoreState (pins/keystore.lock.toml).
 // Provides the device/system keybag (handles 0 and -3) for bluetoothd link keys, per-user software keybags
 // (session handle -2, -uid, and dynamic handles) for secd's Data Protection Keychain using keys derived from
-// /chosen/unique-chip-id and the calling UID, and read-only system-bag FirstUnlock state for bluetoothd and
-// non-root session services/UI (sharingd, rapportd, ShareSheetUI). loginwindow, opendirectoryd, keybagd and
-// APFS receive kIOReturnNotReady on open, keeping password changes, loginwindow and APFS on their no-SEP fallback paths.
+// /chosen/unique-chip-id and the calling UID, and read-only session lock-state queries on system bags and a
+// caller's own -2/-uid handles for non-admin session daemons/UI (useractivityd, sharingd, rapportd, ShareSheetUI).
+// loginwindow, opendirectoryd, keybagd and unentitled root (APFS) receive kIOReturnNotReady on open, keeping
+// password changes, loginwindow and APFS on their no-SEP fallback paths.
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -148,17 +149,24 @@ struct UserBagStore {
         uid = (h == kSessionHandle) ? callerUid : static_cast<uint32_t>(-static_cast<int64_t>(h));
         return callerUid == 0 || uid == callerUid;
     }
+    bool lookupSession(int32_t h, uint32_t uid, UserBag &out, uint64_t &canon) {
+        uint8_t uuid[16]; if (!defaultUserUuid(uid, uuid)) return false;
+        IOLockLock(lock);
+        int idx = findLocked(uid, uuid);
+        if (idx >= 0) out = bags[idx]; else { out = UserBag{true, true, uid, 0, {}}; memcpy(out.uuid, uuid, 16); }
+        IOLockUnlock(lock);
+        canon = static_cast<uint64_t>(static_cast<uint32_t>(h)); return true;
+    }
+    bool resolveSession(uint64_t raw, uint32_t callerUid, UserBag &out, uint64_t &canon) {
+        int32_t h = 0; uint32_t uid = 0;
+        return lock && callerUid != 0 && normHandle(raw, h) && sessionUid(h, callerUid, uid) &&
+               lookupSession(h, uid, out, canon);
+    }
     bool resolve(uint64_t raw, uint32_t callerUid, UserBag &out, uint64_t &canon) {
         int32_t h = 0; uint32_t uid = 0;
         if (!lock || !normHandle(raw, h)) return false;
-        if (sessionUid(h, callerUid, uid)) {
-            uint8_t uuid[16]; if (!defaultUserUuid(uid, uuid)) return false;
-            IOLockLock(lock);
-            int idx = findLocked(uid, uuid);
-            if (idx >= 0) out = bags[idx]; else { out = UserBag{true, true, uid, 0, {}}; memcpy(out.uuid, uuid, 16); }
-            IOLockUnlock(lock);
-            canon = static_cast<uint64_t>(static_cast<uint32_t>(h)); return true;
-        }
+        if (sessionUid(h, callerUid, uid))
+            return lookupSession(h, uid, out, canon);
         if (h < 1 || static_cast<size_t>(h) > kMaxUserBags) return false;
         IOLockLock(lock);
         const bool ok = bags[h - 1].active && (callerUid == 0 || bags[h - 1].uid == callerUid);
@@ -422,13 +430,22 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     OSDeclareDefaultStructors(AppleKeyStoreUserClient)
     UserBagStore *fStore = nullptr;
     bool fCanAccessKeys = false;
+    bool fCanReadSessionState = false;
     uint32_t fUid = 0;
     bool resolveUser(uint64_t raw, UserBag &bag, uint64_t &ch) const
     {
         return fCanAccessKeys && fStore && fStore->resolve(raw, fUid, bag, ch);
     }
+    bool resolveUserState(uint64_t raw, UserBag &bag, uint64_t &ch) const
+    {
+        return resolveUser(raw, bag, ch) ||
+               (fCanReadSessionState && fStore && fStore->resolveSession(raw, fUid, bag, ch));
+    }
 public:
-    void configure(UserBagStore *store, bool allowed, uint32_t uid) { fStore = store; fCanAccessKeys = allowed; fUid = uid; }
+    void configure(UserBagStore *store, bool canAccessKeys, bool canReadSessionState, uint32_t uid)
+    {
+        fStore = store; fCanAccessKeys = canAccessKeys; fCanReadSessionState = canReadSessionState; fUid = uid;
+    }
     IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                             OSObject *, void *) override
@@ -478,7 +495,7 @@ public:
             return rc;
         }
         case kSelCacheFlow:
-            if (args->scalarInputCount > 0 && (!args->scalarInput || (!isSystemBag(args->scalarInput[0]) && !resolveUser(args->scalarInput[0], bag, ch))))
+            if (args->scalarInputCount > 0 && (!args->scalarInput || (!isSystemBag(args->scalarInput[0]) && !resolveUserState(args->scalarInput[0], bag, ch))))
                 return kAksError;
             args->scalarOutputCount = 0;
             return kIOReturnSuccess;
@@ -494,7 +511,7 @@ public:
             if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 1 || !args->scalarOutput)
                 return kIOReturnBadArgument;
             if (isSystemBag(args->scalarInput[0])) { args->scalarOutput[0] = kUnlockedSinceBoot; return kIOReturnSuccess; }
-            if (!resolveUser(args->scalarInput[0], bag, ch)) return kAksError;
+            if (!resolveUserState(args->scalarInput[0], bag, ch)) return kAksError;
             args->scalarOutput[0] = bag.unlocked ? kUnlockedSinceBoot : kLockedState;
             return kIOReturnSuccess;
         case kSelDeviceState:
@@ -502,7 +519,7 @@ public:
             if (args->scalarInputCount > 1 || args->scalarOutputCount != 0)
                 return kIOReturnBadArgument;
             uint64_t sls = kUnlockedState;
-            if (args->scalarInputCount == 1 && (!args->scalarInput || (!isSystemBag(args->scalarInput[0]) && !resolveUser(args->scalarInput[0], bag, ch))))
+            if (args->scalarInputCount == 1 && (!args->scalarInput || (!isSystemBag(args->scalarInput[0]) && !resolveUserState(args->scalarInput[0], bag, ch))))
                 return kAksError;
             if (args->scalarInputCount == 1 && !isSystemBag(args->scalarInput[0])) sls = bag.unlocked ? kUnlockedState : kLockedState;
             uint8_t der[160];
@@ -518,7 +535,7 @@ public:
         case kSelGeneration:
             if (args->scalarInputCount != 2 || !args->scalarInput || !args->scalarOutput || args->scalarOutputCount != 1)
                 return kIOReturnBadArgument;
-            if (!isSystemBag(args->scalarInput[0]) && !resolveUser(args->scalarInput[0], bag, ch)) return kAksError;
+            if (!isSystemBag(args->scalarInput[0]) && !resolveUserState(args->scalarInput[0], bag, ch)) return kAksError;
             args->scalarOutput[0] = isSystemBag(args->scalarInput[0]) ? 0 : bag.generation;
             return kIOReturnSuccess;
         default:
@@ -545,14 +562,14 @@ class AppleKeyStore final : public IOService {
         const bool isAdmin =
             IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
         const bool canAccessKeys = hasEntitlement(task, "com.apple.keystore.access-keychain-keys");
-        const bool canReadState =
-            !isAdmin || hasEntitlement(task, "com.apple.BluetoothServices");
-        if (!canAccessKeys && !canReadState)
+        const bool canReadSessionState = !isAdmin;
+        const bool canReadSystemState = canReadSessionState || hasEntitlement(task, "com.apple.BluetoothServices");
+        if (!canAccessKeys && !canReadSystemState)
             return kIOReturnNotReady;
         AppleKeyStoreUserClient *client = new AppleKeyStoreUserClient;
         if (!client)
             return kIOReturnNoMemory;
-        client->configure(&fStore, canAccessKeys, static_cast<uint32_t>(kauth_getuid()));
+        client->configure(&fStore, canAccessKeys, canReadSessionState, static_cast<uint32_t>(kauth_getuid()));
         if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
             client->release();
             return kIOReturnError;

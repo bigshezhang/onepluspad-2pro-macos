@@ -72,6 +72,8 @@ int main()
     MockTask sharingd{false, {"com.apple.private.airdrop.client", "com.apple.keystore.device"}};
     MockTask rapportd{false, {"com.apple.sharing.airdrop.service", "com.apple.bluetooth.system"}};
     MockTask shareSheetUI{false, {}};
+    MockTask userBt{false, {"com.apple.BluetoothServices"}};
+    MockTask sessionApp{false, {}};
     MockTask bluetoothd{true, {"com.apple.BluetoothServices"}};
     MockTask systemSecd{true, {"com.apple.keystore.access-keychain-keys"}};
 
@@ -337,6 +339,104 @@ int main()
         assert(secd501->externalMethod(12, &lk) == kIOReturnSuccess);
         assert(secd501->externalMethod(7, &ls) == kIOReturnSuccess && st == 4);
         assert(secd501->externalMethod(11, &uLocked) == kIOReturnSuccess && std::memcmp(outPlain, plain40, 40) == 0);
+        // Non-privileged session clients (useractivityd/sharingd/rapportd) get strictly read-only own-session state.
+        gCallerUid = 501;
+        IOUserClient *sessClient = nullptr;
+        assert(service->newUserClient(&sessionApp, &sessionApp, 0, nullptr, &sessClient) == kIOReturnSuccess && sessClient);
+        IOUserClient *userBtClient = nullptr;
+        assert(service->newUserClient(&userBt, &userBt, 0, &userBtClient) == kIOReturnSuccess && userBtClient);
+        for (IOUserClient *roClient : {sessClient, userBtClient}) {
+            for (uint64_t okBag : {uint64_t(0), devBag, hSess, h501}) {
+                uint64_t lsOut = 0;
+                IOExternalMethodArguments lsArgs{&okBag, 1, &lsOut, 1};
+                assert(roClient->externalMethod(7, &lsArgs) == kIOReturnSuccess && lsOut == 4);
+                for (uint32_t sel : {17u, 35u}) {
+                    IOExternalMethodArguments dsArgs{&okBag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+                    assert(roClient->externalMethod(sel, &dsArgs) == kIOReturnSuccess);
+                    std::map<std::string, int64_t> decState;
+                    assert(decodeDerState(stateBuf, dsArgs.structureOutputSize, decState));
+                    assert(decState["sls"] == 0 && decState["ss"] == 4);
+                }
+                uint64_t genIn[2] = {okBag, 7}, genVal = 99;
+                IOExternalMethodArguments genArgs{genIn, 2, &genVal, 1};
+                assert(roClient->externalMethod(40, &genArgs) == kIOReturnSuccess && genVal == 0);
+                IOExternalMethodArguments cfArgs{&okBag, 1};
+                assert(roClient->externalMethod(160, &cfArgs) == kIOReturnSuccess);
+            }
+            // Cross-UID (-502) and caller's own dynamic handle (createdHandle) remain invisible without access-keychain-keys.
+            for (uint64_t deniedBag : {h502, createdHandle}) {
+                uint64_t lsOut = 0;
+                IOExternalMethodArguments lsArgs{&deniedBag, 1, &lsOut, 1};
+                assert(roClient->externalMethod(7, &lsArgs) == kAksError);
+                for (uint32_t sel : {17u, 35u}) {
+                    IOExternalMethodArguments dsArgs{&deniedBag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+                    assert(roClient->externalMethod(sel, &dsArgs) == kAksError);
+                }
+                uint64_t genIn[2] = {deniedBag, 7}, genVal = 99;
+                IOExternalMethodArguments genArgs{genIn, 2, &genVal, 1};
+                assert(roClient->externalMethod(40, &genArgs) == kAksError);
+                IOExternalMethodArguments cfArgs{&deniedBag, 1};
+                assert(roClient->externalMethod(160, &cfArgs) == kAksError);
+            }
+            // User-bag UUID stays restricted to access-keychain-keys clients.
+            uint8_t tmpUuid[16]{};
+            IOExternalMethodArguments idSess{&hSess, 1, nullptr, 0, tmpUuid, sizeof(tmpUuid)};
+            assert(roClient->externalMethod(23, &idSess) == kAksError);
+            // Every mutating or key operation remains strictly rejected with kIOReturnNotPermitted.
+            for (uint64_t targetBag : {uint64_t(0), hSess}) {
+                uint64_t wIn[2] = {targetBag, 7}, wOut = 0;
+                uint8_t keyBuf[16]{1}, outBuf[32]{};
+                IOExternalMethodArguments wArgs{wIn, 2, &wOut, 1, outBuf, sizeof(outBuf), nullptr, 0, keyBuf, sizeof(keyBuf)};
+                assert(roClient->externalMethod(10, &wArgs) == kIOReturnNotPermitted);
+                IOExternalMethodArguments uArgs{wIn, 2, nullptr, 0, keyBuf, sizeof(keyBuf), nullptr, 0, outBuf, 24};
+                assert(roClient->externalMethod(11, &uArgs) == kIOReturnNotPermitted);
+            }
+            uint64_t dummyOut = 0;
+            uint8_t dummyBuf[64]{};
+            IOExternalMethodArguments crArgs{nullptr, 0, &dummyOut, 1};
+            assert(roClient->externalMethod(2, &crArgs) == kIOReturnNotPermitted);
+            IOExternalMethodArguments cpArgs{&hSess, 1, nullptr, 0, dummyBuf, sizeof(dummyBuf)};
+            assert(roClient->externalMethod(3, &cpArgs) == kIOReturnNotPermitted);
+            IOExternalMethodArguments ldArgs{nullptr, 0, &dummyOut, 1, nullptr, 0, nullptr, 0, ukbBlob, 36};
+            assert(roClient->externalMethod(6, &ldArgs) == kIOReturnNotPermitted);
+            for (uint64_t mutBag : {hSess, h501, createdHandle}) {
+                IOExternalMethodArguments mArgs{&mutBag, 1};
+                assert(roClient->externalMethod(4, &mArgs) == kIOReturnNotPermitted);
+                assert(roClient->externalMethod(12, &mArgs) == kIOReturnNotPermitted);
+                assert(roClient->externalMethod(13, &mArgs) == kIOReturnNotPermitted);
+            }
+        }
+        // Session lock/unlock mutations by secd501 are reflected to read-only session clients in real time.
+        IOExternalMethodArguments lockSess{&hSess, 1};
+        assert(secd501->externalMethod(13, &lockSess) == kIOReturnSuccess);
+        {
+            uint64_t stSess = 0;
+            IOExternalMethodArguments lsSess{&hSess, 1, &stSess, 1};
+            assert(sessClient->externalMethod(7, &lsSess) == kIOReturnSuccess && stSess == 1);
+            IOExternalMethodArguments dsSess{&h501, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(sessClient->externalMethod(35, &dsSess) == kIOReturnSuccess);
+            std::map<std::string, int64_t> decLocked;
+            assert(decodeDerState(stateBuf, dsSess.structureOutputSize, decLocked) && decLocked["sls"] == 1);
+        }
+        assert(secd501->externalMethod(12, &lockSess) == kIOReturnSuccess);
+        {
+            uint64_t stSess = 0;
+            IOExternalMethodArguments lsSess{&hSess, 1, &stSess, 1};
+            assert(sessClient->externalMethod(7, &lsSess) == kIOReturnSuccess && stSess == 4);
+        }
+        // Defensive guard: a non-admin client with UID 0 cannot use read-only session resolution.
+        gCallerUid = 0;
+        IOUserClient *uid0Ro = nullptr;
+        assert(service->newUserClient(&sessionApp, &sessionApp, 0, nullptr, &uid0Ro) == kIOReturnSuccess && uid0Ro);
+        for (uint64_t badBag : {hSess, h501}) {
+            uint64_t stZero = 0;
+            IOExternalMethodArguments lsZero{&badBag, 1, &stZero, 1};
+            assert(uid0Ro->externalMethod(7, &lsZero) == kAksError);
+        }
+        uid0Ro->release();
+        userBtClient->release();
+        sessClient->release();
+
         assert(secd501->externalMethod(4, &lk) == kIOReturnSuccess);
         assert(secd501->externalMethod(7, &ls) == kAksError);
     }
