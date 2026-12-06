@@ -34,9 +34,15 @@ struct ErhaiBtHciShim {
   static constexpr size_t kMaxAdvSlots = 8;
   static constexpr size_t kInjQueueCap = 12;
   static constexpr size_t kInjCmdMax = 40;
-  // Time-slice rotation interval (ms) across concurrent Legacy LE Advertising instances
-  // (Bluetooth Core Spec Vol 4 Part E 7.8.5 allows >= 20 ms intervals; 150 ms yields 5-7 bursts per slice).
+  static constexpr size_t kUnknownVscSlots = 16;
+  // Time-slice rotation intervals (ms) across concurrent Legacy LE Advertising instances
+  // (Bluetooth Core Spec Vol 4 Part E 7.8.5 allows >= 20 ms intervals): equal 150 ms slices
+  // when slots share connectability, or weighted 360 ms / 90 ms when a connectable ADV_IND
+  // Continuity slot competes with non-connectable slots to preserve its RPA window.
   static constexpr uint64_t kRotateSliceMs = 150;
+  // Weighted dwell for mixed connectable/non-connectable slots (Bluetooth Core Spec Vol 4 Part E 7.8.5).
+  static constexpr uint64_t kConnectableSliceMs = 360;
+  static constexpr uint64_t kNonConnBurstSliceMs = 90;
   // Upper bound (ms) to clear a stalled in-flight HCI command tracker (matches BtBringup.h 500 ms HCI command budget).
   static constexpr uint64_t kInFlightTimeoutMs = 500;
 
@@ -80,6 +86,13 @@ struct ErhaiBtHciShim {
     uint8_t advData[31] = {};
     uint8_t scanRspLen = 0;
     uint8_t scanRsp[31] = {};
+    uint64_t expireMs = 0;
+  };
+
+  struct UnknownVscEntry {
+    uint16_t opcode = 0;
+    uint8_t lastLen = 0;
+    uint32_t count = 0;
   };
 
   struct InjCmd {
@@ -93,6 +106,8 @@ struct ErhaiBtHciShim {
   AdvSlot advSlots[kMaxAdvSlots] = {};
   int8_t activeAdvSlot = -1;
   bool ctrlAdvEnabled = false;
+  bool advResumePending = false;
+  uint64_t advExpiredCount = 0;
 
   InjCmd injQ[kInjQueueCap] = {};
   size_t injHead = 0;
@@ -120,12 +135,16 @@ struct ErhaiBtHciShim {
   bool hasRandomAddress = false;
   uint64_t advSetRandomMask = 0;
   uint64_t vscCount = 0;
+  UnknownVscEntry unknownVsc[kUnknownVscSlots] = {};
+  size_t unknownVscCount = 0;
+  uint32_t unknownVscOverflow = 0;
 
   void resetMultiAdvState()
   {
     for (size_t i = 0; i < kMaxAdvSlots; ++i) advSlots[i] = AdvSlot{};
     activeAdvSlot = -1;
     ctrlAdvEnabled = false;
+    advResumePending = false;
     injHead = 0;
     injLen = 0;
     injInFlight = false;
@@ -161,6 +180,7 @@ struct ErhaiBtHciShim {
     hostCmdInFlight = 0;
     hostRandInFlight = false;
     reenableAfterHostRand = false;
+    advResumePending = false;
     deferredHostActive = false;
     deferredHostLen = 0;
   }
@@ -171,6 +191,10 @@ struct ErhaiBtHciShim {
     rxFramer = RxFramer{};
     hasRandomAddress = false;
     advSetRandomMask = 0;
+    for (size_t i = 0; i < kUnknownVscSlots; ++i) unknownVsc[i] = UnknownVscEntry{};
+    unknownVscCount = 0;
+    unknownVscOverflow = 0;
+    advExpiredCount = 0;
     resetMultiAdvState();
   }
 
@@ -253,6 +277,7 @@ struct ErhaiBtHciShim {
 
   void enqueueDisableAdvAndRestoreHostAddr()
   {
+    advResumePending = false;
     if (!deferredHostActive) clearInjQueue();
     if (advWillBeEnabled()) enqueueAdvEnable(false);
     if (hasHostRandomAddr) (void)pushInjCmd(0x2005u, hostRandomAddr, 6u);
@@ -261,6 +286,7 @@ struct ErhaiBtHciShim {
   void enqueueSyncSlot(uint8_t inst)
   {
     if (inst >= kMaxAdvSlots || !advSlots[inst].allocated || !advSlots[inst].enabled) return;
+    advResumePending = false;
     const AdvSlot &slot = advSlots[inst];
     if (!deferredHostActive) clearInjQueue();
 
@@ -316,6 +342,40 @@ struct ErhaiBtHciShim {
     return count;
   }
 
+  uint64_t currentSliceMs() const
+  {
+    if (activeAdvSlot < 0 || size_t(activeAdvSlot) >= kMaxAdvSlots) return kRotateSliceMs;
+    bool hasConn = false, hasNonConn = false;
+    for (size_t i = 0; i < kMaxAdvSlots; ++i) {
+      if (!advSlots[i].allocated || !advSlots[i].enabled) continue;
+      if (advSlots[i].advType == 0x00u) hasConn = true;
+      else hasNonConn = true;
+    }
+    if (hasConn && hasNonConn)
+      return advSlots[activeAdvSlot].advType == 0x00u ? kConnectableSliceMs : kNonConnBurstSliceMs;
+    return kRotateSliceMs;
+  }
+
+  void recordUnknownVsc(uint16_t opcode, uint8_t plen)
+  {
+    for (size_t i = 0; i < unknownVscCount; ++i) {
+      if (unknownVsc[i].opcode == opcode) {
+        ++unknownVsc[i].count;
+        unknownVsc[i].lastLen = plen;
+        return;
+      }
+    }
+    if (unknownVscCount < kUnknownVscSlots) unknownVsc[unknownVscCount++] = UnknownVscEntry{opcode, plen, 1u};
+    else ++unknownVscOverflow;
+  }
+
+  uint32_t unknownVscHits(uint16_t opcode) const
+  {
+    for (size_t i = 0; i < unknownVscCount; ++i)
+      if (unknownVsc[i].opcode == opcode) return unknownVsc[i].count;
+    return 0;
+  }
+
   void tick(uint64_t nowMs)
   {
     lastNowMs = nowMs;
@@ -329,14 +389,51 @@ struct ErhaiBtHciShim {
       hostCmdInFlight = 0;
       hostRandInFlight = false;
     }
-    if (!deferredHostActive && !injInFlight && injLen == 0 && hostCmdInFlight == 0 && countEnabledSlots() >= 2u) {
-      if ((nowMs - lastRotateMs) >= kRotateSliceMs) {
-        const int8_t next = findNextEnabledSlot(activeAdvSlot);
-        if (next >= 0 && next != activeAdvSlot) {
-          activeAdvSlot = next;
-          lastRotateMs = nowMs;
-          enqueueSyncSlot(uint8_t(next));
-        }
+    if (deferredHostActive || injInFlight || injLen != 0 || hostCmdInFlight != 0) return;
+
+    // Retire Multi-Adv instances whose 0xfd4d duration32 window has elapsed.
+    bool activeExpired = false;
+    for (size_t i = 0; i < kMaxAdvSlots; ++i) {
+      if (advSlots[i].allocated && advSlots[i].enabled && advSlots[i].expireMs != 0 && nowMs >= advSlots[i].expireMs) {
+        advSlots[i].enabled = false;
+        advSlots[i].expireMs = 0;
+        ++advExpiredCount;
+        if (activeAdvSlot == int8_t(i)) activeExpired = true;
+      }
+    }
+    if (activeExpired) {
+      const int8_t next = findNextEnabledSlot(activeAdvSlot);
+      if (next >= 0) {
+        activeAdvSlot = next;
+        lastRotateMs = nowMs;
+        enqueueSyncSlot(uint8_t(next));
+      } else {
+        activeAdvSlot = -1;
+        enqueueDisableAdvAndRestoreHostAddr();
+      }
+      return;
+    }
+
+    // Resume advertising after a peripheral LE connection auto-stopped Legacy Advertising (single or multi-slot).
+    if (advResumePending) {
+      advResumePending = false;
+      int8_t resume = (activeAdvSlot >= 0 && advSlots[activeAdvSlot].allocated && advSlots[activeAdvSlot].enabled)
+                          ? activeAdvSlot
+                          : findNextEnabledSlot(-1);
+      if (resume >= 0) {
+        activeAdvSlot = resume;
+        lastRotateMs = nowMs;
+        enqueueSyncSlot(uint8_t(resume));
+        return;
+      }
+    }
+
+    if (countEnabledSlots() >= 2u && (nowMs - lastRotateMs) >= currentSliceMs()) {
+      const int8_t next = findNextEnabledSlot(activeAdvSlot);
+      if (next >= 0 && next != activeAdvSlot) {
+        activeAdvSlot = next;
+        lastRotateMs = nowMs;
+        enqueueSyncSlot(uint8_t(next));
       }
     }
   }
@@ -558,8 +655,12 @@ struct ErhaiBtHciShim {
       if (f.hdr[0] == 0x04u && f.hdr[1] == 0x3eu) {
         if (f.pos == 3) f.leSub = b;
         else if (f.pos == 4) f.leStatus = b;
-        else if (f.pos == 7 && (f.leSub == 0x01u || f.leSub == 0x0au) && f.leStatus == 0x00u && b == 0x01u)
+        else if (f.pos == 7 && (f.leSub == 0x01u || f.leSub == 0x0au) && f.leStatus == 0x00u && b == 0x01u) {
           ctrlAdvEnabled = false;  // Controller automatically stops Legacy Advertising on peripheral connection.
+          if (countEnabledSlots() >= 1u) advResumePending = true;
+        }
+      } else if (f.hdr[0] == 0x04u && f.hdr[1] == 0x05u && f.pos == 3 && b == 0x00u) {
+        if (!ctrlAdvEnabled && countEnabledSlots() >= 1u) advResumePending = true;
       }
 
       if (f.patchCmdMask && f.pos == 25) b = uint8_t(b | 0x0cu);
@@ -781,18 +882,27 @@ struct ErhaiBtHciShim {
       const bool enable = (params[1] != 0);
       advSlots[inst].enabled = enable;
       if (enable) {
+        // Duration in 10 ms units (Bluetooth Core Spec Vol 4 Part E 7.8.56); 0 means indefinite.
+        const uint32_t dur = (plen >= 6u) ? (uint32_t(params[2]) | (uint32_t(params[3]) << 8) |
+                                             (uint32_t(params[4]) << 16) | (uint32_t(params[5]) << 24))
+                                          : 0u;
+        const uint64_t durMs = uint64_t(dur) * 10u;
+        advSlots[inst].expireMs = dur ? ((UINT64_MAX - lastNowMs > durMs) ? (lastNowMs + durMs) : UINT64_MAX) : 0u;
         activeAdvSlot = int8_t(inst);
         lastRotateMs = lastNowMs;
         enqueueSyncSlot(inst);
-      } else if (activeAdvSlot == int8_t(inst)) {
-        const int8_t next = findNextEnabledSlot(int8_t(inst));
-        if (next >= 0) {
-          activeAdvSlot = next;
-          lastRotateMs = lastNowMs;
-          enqueueSyncSlot(uint8_t(next));
-        } else {
-          activeAdvSlot = -1;
-          enqueueDisableAdvAndRestoreHostAddr();
+      } else {
+        advSlots[inst].expireMs = 0u;
+        if (activeAdvSlot == int8_t(inst)) {
+          const int8_t next = findNextEnabledSlot(int8_t(inst));
+          if (next >= 0) {
+            activeAdvSlot = next;
+            lastRotateMs = lastNowMs;
+            enqueueSyncSlot(uint8_t(next));
+          } else {
+            activeAdvSlot = -1;
+            enqueueDisableAdvAndRestoreHostAddr();
+          }
         }
       }
       break;
@@ -811,6 +921,7 @@ struct ErhaiBtHciShim {
       break;
     }
     default:
+      recordUnknownVsc(opcode, plen);
       ev[6] = 0x01u;  // Unknown HCI Command
       ev[2] = 4u;
       evLen = 7u;

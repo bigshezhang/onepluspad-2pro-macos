@@ -442,6 +442,114 @@ static void testMultiAdvBridgeAndRotation()
   assert(shim.activeAdvSlot == -1);
 }
 
+static void testContinuityWeightedDwellResumeExpiryAndUnknownVsc()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  shim.tick(2000);
+
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+
+  // Record host random address so disable-on-expiry can restore it.
+  txIn.push({0x01, 0x05, 0x20, 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x44});
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  toHost.clear();
+
+  // 1. Create slot 0 (connectable ADV_IND 0x00, Handoff/Clipboard Type 0x0c) and slot 1 (non-conn 0x03, AirDrop Type 0x05).
+  txIn.push({0x01, 0x48, 0xfd, 0x07, 0x01, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60});
+  txIn.push({0x01, 0x48, 0xfd, 0x07, 0x01, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0});
+  txIn.push({0x01, 0x4a, 0xfd, 0x08, 0x00, 0x20, 0x00, 0x30, 0x00, 0x00, 0x07, 0x00});  // advType = 0x00 (ADV_IND)
+  std::vector<uint8_t> handoff = {0x01, 0x4b, 0xfd, 0x21, 0x00, 0x05, 0x04, 0xff, 0x4c, 0x00, 0x0c};
+  handoff.resize(4 + 33, 0x00);
+  txIn.push(handoff.data(), handoff.size());
+  txIn.push({0x01, 0x4d, 0xfd, 0x07, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});  // indefinite
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(shim.activeAdvSlot == 0 && shim.ctrlAdvEnabled);
+
+  // 2. Single-slot auto-resume after peripheral LE Connection Complete (role=0x01) clears ctrlAdvEnabled.
+  toCtrl.clear();
+  toHost.clear();
+  const uint8_t leConnEv[22] = {0x04, 0x3e, 0x13, 0x01, 0x00, 0x40, 0x00, 0x01};
+  shim.forwardRealRx(leConnEv, sizeof(leConnEv), [&](const uint8_t *, size_t n) { return n; });
+  assert(!shim.ctrlAdvEnabled);
+  assert(shim.advResumePending);
+  shim.tick(2005);
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(shim.ctrlAdvEnabled);
+  assert(!shim.advResumePending);
+  assert(shim.activeAdvSlot == 0);
+  assert(toCtrl.size() == 5 && toCtrl[4][1] == 0x0a && toCtrl[4][4] == 0x01);
+
+  // 3. Add non-connectable slot 1 with finite duration32 = 50 (500 ms = 50 * 10 ms) and verify weighted 360/90 ms dwell.
+  toCtrl.clear();
+  toHost.clear();
+  txIn.push({0x01, 0x4a, 0xfd, 0x08, 0x01, 0x20, 0x00, 0x30, 0x00, 0x03, 0x07, 0x00});  // advType = 0x03 (ADV_NONCONN_IND)
+  std::vector<uint8_t> airdrop = {0x01, 0x4b, 0xfd, 0x21, 0x01, 0x05, 0x04, 0xff, 0x4c, 0x00, 0x05};
+  airdrop.resize(4 + 33, 0x00);
+  txIn.push(airdrop.data(), airdrop.size());
+  txIn.push({0x01, 0x4d, 0xfd, 0x07, 0x01, 0x01, 0x32, 0x00, 0x00, 0x00, 0x00});  // duration32 = 50 -> expires at 2005 + 500 = 2505
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(shim.activeAdvSlot == 1);
+
+  // Non-connectable slot 1 yields after 90 ms (2005 + 90 = 2095), not before.
+  toCtrl.clear();
+  shim.tick(2094);
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(shim.activeAdvSlot == 1 && toCtrl.empty());
+  shim.tick(2095);
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(shim.activeAdvSlot == 0 && !toCtrl.empty());
+
+  // Connectable slot 0 holds for 360 ms (2095 + 360 = 2455), staying on air at +200 ms.
+  toCtrl.clear();
+  shim.tick(2454);
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(shim.activeAdvSlot == 0 && toCtrl.empty());
+  shim.tick(2455);
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(shim.activeAdvSlot == 1 && !toCtrl.empty());
+
+  // 4. At t=2505 ms, slot 1 duration32 expires and auto-retires back to slot 0!
+  toCtrl.clear();
+  shim.tick(2505);
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(!shim.advSlots[1].enabled);
+  assert(shim.advExpiredCount == 1);
+  assert(shim.activeAdvSlot == 0 && shim.ctrlAdvEnabled);
+
+  // Re-enable slot 0 with a 100 ms duration (10 * 10 ms) -> sole slot expiry disables adv & restores host RPA.
+  toCtrl.clear();
+  txIn.push({0x01, 0x4d, 0xfd, 0x07, 0x00, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x00});
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  shim.tick(2605);
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(!shim.advSlots[0].enabled && !shim.ctrlAdvEnabled && shim.activeAdvSlot == -1);
+  assert(shim.advExpiredCount == 2);
+  assert(toCtrl.size() == 2 && toCtrl[0][1] == 0x0a && toCtrl[0][4] == 0x00);
+  assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x05, 0x20, 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x44}));
+
+  // 5. Unknown OGF 0x3f VSCs (e.g. Broadcom APCF 0xfd57 / audio 0xfc1c) are recorded & saturate cleanly at 16 slots.
+  toCtrl.clear();
+  toHost.clear();
+  txIn.push({0x01, 0x57, 0xfd, 0x02, 0x01, 0x00});
+  txIn.push({0x01, 0x57, 0xfd, 0x02, 0x01, 0x01});
+  txIn.push({0x01, 0x1c, 0xfc, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00});
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(shim.unknownVscCount == 2);
+  assert(shim.unknownVscHits(0xfd57u) == 2 && shim.unknownVscHits(0xfc1cu) == 1);
+  for (uint16_t i = 0; i < 18u; ++i) {
+    const uint16_t op = uint16_t(0xfd60u + i);
+    txIn.push({0x01, uint8_t(op & 0xffu), uint8_t(op >> 8), 0x00});
+  }
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(shim.unknownVscCount == ErhaiBtHciShim::kUnknownVscSlots);
+  assert(shim.unknownVscOverflow == 4u);
+}
+
 }  // namespace
 
 int main()
@@ -450,6 +558,7 @@ int main()
   testLeOwnAddressSanitization();
   testOversizedUnknownDropAndA2dpReassembly();
   testMultiAdvBridgeAndRotation();
-  std::puts("hci_shim: Broadcom VSCs, Multi-Adv bridge, continuous RX framer, LE address sanitization, oversized drop and A2DP MTU PASS");
+  testContinuityWeightedDwellResumeExpiryAndUnknownVsc();
+  std::puts("hci_shim: Broadcom VSCs, Multi-Adv bridge, Continuity dwell/resume/expiry, unknown VSC table, continuous RX framer, LE address sanitization, oversized drop and A2DP MTU PASS");
   return 0;
 }
