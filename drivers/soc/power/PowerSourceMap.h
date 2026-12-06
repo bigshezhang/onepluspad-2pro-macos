@@ -24,6 +24,12 @@ inline PowerValues mapPower(const PbmState &b, const PianoChargeContract &c, con
     p.toEmpty = p.amperageMa < 0 ? minutes(p.rawMah, -int64_t(p.amperageMa)) : 65535;
     p.toFull = p.charging && p.fullMah > p.rawMah ? minutes(p.fullMah - p.rawMah, p.amperageMa) : 65535;
     p.contractKnown = p.online && piano_contract_fresh(&c, now);
+    p.adapterKind = classifyAdapter(p.online, view.pump, view.pps, view.raised, view.qc,
+        p.contractKnown && c.pd, pagani_bm_has(&b, PbmUsbAdapter) ? uint32_t(v[PbmUsbAdapter]) : 0u);
+    if (p.online && c.pdos) {
+        p.hvcCount = decodeUsbHvcMenu(c.source_pdo, c.pdos, p.hvcMenu);
+        p.hvcIndex = c.object > 0 && c.object <= p.hvcCount ? c.object - 1 : 0;
+    }
     if (p.online && view.pump && view.pumpMv && view.pumpMa) {
         p.mv = view.pumpMv; p.ma = view.pumpMa;
         p.watts = view.pumpW ? view.pumpW : (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
