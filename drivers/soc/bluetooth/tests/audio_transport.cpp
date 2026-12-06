@@ -27,12 +27,14 @@ static void testIrqPolicyAndStormGuard()
   assert(!p.irqUsable());
   assert(p.waitMs(true, true) == ErhaiBtIrqPolicy::kPollFallbackMs);
 
-  // Enabled and attached: 8 ms active, 50 ms idle, 1 ms if not armed.
+  // Enabled and attached: 4 ms SCO active, 8 ms active, 50 ms idle, 1 ms if not armed.
   p.enabled = true;
   assert(p.irqUsable());
+  assert(p.waitMs(true, true, true) == ErhaiBtIrqPolicy::kIrqScoWaitMs);
+  assert(p.waitMs(true, false, true) == ErhaiBtIrqPolicy::kIrqScoWaitMs);
   assert(p.waitMs(true, true) == ErhaiBtIrqPolicy::kIrqActiveWaitMs);
   assert(p.waitMs(true, false) == ErhaiBtIrqPolicy::kIrqIdleWaitMs);
-  assert(p.waitMs(false, true) == ErhaiBtIrqPolicy::kPollFallbackMs);
+  assert(p.waitMs(false, true, true) == ErhaiBtIrqPolicy::kPollFallbackMs);
 
   // Productive IRQs reset consecutiveNoRx and never trip storm guard.
   for (uint32_t i = 0; i < ErhaiBtIrqPolicy::kStormLimit * 2u; ++i) {
@@ -94,39 +96,60 @@ static void testAudioStatsAndUnknownVsc()
   enhSco[4 + 51] = 0x00u;  // Output_Data_Path (HCI)
   st.observeTx(enhSco, sizeof enhSco);
 
-  // Synchronous_Connection_Complete (0x2c) status=0x00, linkType=0x02 (eSCO).
+  // Read_Buffer_Size (0x1005) Command Complete (without H4 0x04 indicator): SCO MTU=60, total=8.
+  const uint8_t bufSizeCc[13] = {0x0eu, 0x0bu, 0x01u, 0x05u, 0x10u, 0x00u, 0xfdu, 0x03u, 60u, 0x08u, 0x00u, 0x08u, 0x00u};
+  st.observeRx(0x04u, bufSizeCc, sizeof bufSizeCc);
+  assert(st.scoMtu == 60u && st.scoTotalPkts == 8u);
+
+  // Synchronous_Connection_Complete (0x2c) handle=0x0005, status=0x00, linkType=0x02 (eSCO).
   uint8_t scoCc[19] = {};
-  scoCc[0] = 0x2cu;
-  scoCc[1] = 0x11u;
-  scoCc[2] = 0x00u;
-  scoCc[11] = 0x02u;
+  scoCc[0] = 0x2cu; scoCc[1] = 0x11u; scoCc[2] = 0x00u; scoCc[3] = 0x05u; scoCc[4] = 0x00u; scoCc[11] = 0x02u;
   st.observeRx(0x04u, scoCc, sizeof scoCc);
+  assert(st.hasActiveSco() && st.activeScoCount == 1u);
 
-  st.formatAudioStats(buf, sizeof buf);
-  assert(strcmp(buf, "tx_acl=1 rx_acl=1 max_acl=1029/2064 tx_sco=1 rx_sco=1 sco_cmd=1/1 path=01/00 sco_cc=1 st=00 lt=02") == 0);
+  // Number_Of_Completed_Packets (0x13) with 1 ACL handle (0x0040, ignored) + 1 SCO handle (0x0005, +3).
+  const uint8_t nocp[11] = {0x13u, 0x09u, 0x02u, 0x40u, 0x00u, 0x02u, 0x00u, 0x05u, 0x00u, 0x03u, 0x00u};
+  st.observeRx(0x04u, nocp, sizeof nocp);
+  assert(st.scoNocpPackets == 3u);
+  // Truncated NOCP packet (claims 10 handles in 5 bytes) must never read out of bounds.
+  const uint8_t badNocp[5] = {0x13u, 0x03u, 0x0au, 0x05u, 0x00u};
+  st.observeRx(0x04u, badNocp, sizeof badNocp);
+  assert(st.scoNocpPackets == 3u);
 
-  // Handled Broadcom VSCs and non-VSC opcodes must be ignored by unknown VSC table.
+  st.formatAudioStats(buf, sizeof buf, 2u, 1u, true);
+  assert(strcmp(buf, "tx_acl=1 rx_acl=1 max_acl=1029/2064 tx_sco=1 rx_sco=1 sco_cmd=1/1 path=01/00 sco_cc=1 st=00 lt=02 act=1 mtu=60/8 nocp=3 rw=2 drop=1 wbs=1") == 0);
+
+  // Disconnection_Complete (0x05) removes handle 0x0005 cleanly.
+  const uint8_t discEv[6] = {0x05u, 0x04u, 0x00u, 0x05u, 0x00u, 0x13u};
+  st.observeRx(0x04u, discEv, sizeof discEv);
+  assert(!st.hasActiveSco() && st.activeScoCount == 0u);
+
+  // Handled Broadcom VSCs (including 0xfc1c/0xfc1e/0xfc7e SCO/WBS) and non-VSC opcodes stay out of unknown VSC table.
   st.observeInterceptedVsc(0x0c5au, 0u);
   st.observeInterceptedVsc(0xfc01u, 6u);
+  st.observeInterceptedVsc(0xfc1cu, 5u);
+  st.observeInterceptedVsc(0xfc1eu, 5u);
   st.observeInterceptedVsc(0xfc5au, 0u);
   st.observeInterceptedVsc(0xfc79u, 0u);
+  st.observeInterceptedVsc(0xfc7eu, 3u);
   for (uint16_t op = 0xfd48u; op <= 0xfd4eu; ++op) st.observeInterceptedVsc(op, 8u);
   assert(st.unknownVscCount == 0);
 
-  // Unknown audio VSCs (e.g. 0xfc1c Write_SCO_PCM_INT_Param, 0xfc7e Enable_WBS) are tracked and deduplicated.
-  st.observeInterceptedVsc(0xfc1cu, 5u);
-  st.observeInterceptedVsc(0xfc1cu, 5u);
-  st.observeInterceptedVsc(0xfc7eu, 1u);
-  assert(st.unknownVscCount == 2);
+  // Wave 5A live-captured unimplemented VSCs remain tracked transparently in unknown VSC telemetry.
+  st.observeInterceptedVsc(0xfc2eu, 0u);
+  st.observeInterceptedVsc(0xfc4cu, 36u);
+  st.observeInterceptedVsc(0xfc4cu, 36u);
+  st.observeInterceptedVsc(0xfce9u, 14u);
+  assert(st.unknownVscCount == 3);
   st.formatUnknownVsc(buf, sizeof buf);
-  assert(strcmp(buf, "fc1c:2(5) fc7e:1(1)") == 0);
+  assert(strcmp(buf, "fc2e:1(0) fc4c:2(36) fce9:1(14)") == 0);
 
   // Table saturates cleanly at 16 slots and counts overflow without OOB write.
   for (uint16_t i = 0; i < 18u; ++i) st.observeInterceptedVsc(uint16_t(0xfd00u + i), 3u);
   assert(st.unknownVscCount == ErhaiBtAudioStats::kUnknownVscSlots);
-  assert(st.unknownVscOverflow == 4u);
+  assert(st.unknownVscOverflow == 5u);
   st.formatUnknownVsc(buf, sizeof buf);
-  assert(strstr(buf, "+ovf=4") != nullptr);
+  assert(strstr(buf, "+ovf=5") != nullptr);
 }
 
 static void testGeniSIrqNarrowAndFlush()

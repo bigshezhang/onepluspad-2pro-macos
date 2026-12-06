@@ -19,11 +19,13 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, 
 #endif
 namespace pianobt {
 struct ErhaiBtIrqPolicy {
-  // PianoBluetooth.cpp polled cadence (1 ms); BT Core Spec eSCO 7.5 ms/A2DP 20 ms -> 8 ms; PianoIrq.h idle 50 ms & 64-stray guard.
-  static constexpr uint32_t kPollFallbackMs = 1u, kIrqActiveWaitMs = 8u, kIrqIdleWaitMs = 50u, kStormLimit = 64u;
+  // PianoBluetooth.cpp polled cadence (1 ms); BT Core Spec eSCO 7.5 ms -> 4 ms, A2DP 20 ms -> 8 ms; PianoIrq.h idle 50 ms & 64-stray guard.
+  static constexpr uint32_t kPollFallbackMs = 1u, kIrqScoWaitMs = 4u, kIrqActiveWaitMs = 8u, kIrqIdleWaitMs = 50u, kStormLimit = 64u;
   bool enabled = true, attached = false, tripped = false; uint32_t consecutiveNoRx = 0; uint64_t irqCount = 0, strayCount = 0;
   bool irqUsable() const { return enabled && attached && !__atomic_load_n(&tripped, __ATOMIC_ACQUIRE); }
-  uint32_t waitMs(bool irqArmed, bool active) const { return (irqArmed && irqUsable()) ? (active ? kIrqActiveWaitMs : kIrqIdleWaitMs) : kPollFallbackMs; }
+  uint32_t waitMs(bool irqArmed, bool active, bool scoActive = false) const {
+    return (irqArmed && irqUsable()) ? (scoActive ? kIrqScoWaitMs : (active ? kIrqActiveWaitMs : kIrqIdleWaitMs)) : kPollFallbackMs;
+  }
   void noteIrq(bool wasArmed) { __atomic_add_fetch(&irqCount, 1u, __ATOMIC_RELAXED); if (!wasArmed) { __atomic_add_fetch(&strayCount, 1u, __ATOMIC_RELAXED); if (__atomic_add_fetch(&consecutiveNoRx, 1u, __ATOMIC_RELAXED) >= kStormLimit) __atomic_store_n(&tripped, true, __ATOMIC_RELEASE); } }
   void notePumpResult(bool wokeByIrq, bool gotRx) { if (gotRx) __atomic_store_n(&consecutiveNoRx, 0u, __ATOMIC_RELAXED); else if (wokeByIrq && __atomic_add_fetch(&consecutiveNoRx, 1u, __ATOMIC_RELAXED) >= kStormLimit) __atomic_store_n(&tripped, true, __ATOMIC_RELEASE); }
 };
@@ -41,13 +43,28 @@ struct ErhaiBtWakeGate {
   }
 };
 struct ErhaiBtAudioStats {
-  static constexpr size_t kUnknownVscSlots = 16u;
+  static constexpr size_t kUnknownVscSlots = 16u, kMaxScoHandles = 4u;
   struct UnknownVsc { uint16_t opcode = 0; uint8_t lastLen = 0; uint32_t count = 0; };
-  uint64_t txAclPackets = 0, rxAclPackets = 0, txScoPackets = 0, rxScoPackets = 0, scoSetupLegacy = 0, scoSetupEnhanced = 0, scoConnCompletes = 0;
+  uint64_t txAclPackets = 0, rxAclPackets = 0, txScoPackets = 0, rxScoPackets = 0, scoSetupLegacy = 0, scoSetupEnhanced = 0, scoConnCompletes = 0, scoNocpPackets = 0;
   uint32_t maxTxAclBytes = 0, maxRxAclBytes = 0, unknownVscOverflow = 0;
-  uint8_t lastScoInPath = 0xffu, lastScoOutPath = 0xffu, lastScoStatus = 0xffu, lastScoLinkType = 0xffu;
+  uint16_t scoHandles[kMaxScoHandles] = {}, scoTotalPkts = 0;
+  uint8_t activeScoCount = 0, scoMtu = 0, lastScoInPath = 0xffu, lastScoOutPath = 0xffu, lastScoStatus = 0xffu, lastScoLinkType = 0xffu;
   UnknownVsc unknownVsc[kUnknownVscSlots] = {}; size_t unknownVscCount = 0;
-  static bool isHandledBroadcomVsc(uint16_t op) { return op == 0xfc01u || op == 0xfc5au || op == 0xfc79u || (op >= 0xfd48u && op <= 0xfd4eu); }
+  bool hasActiveSco() const { return activeScoCount != 0u; }
+  bool isActiveScoHandle(uint16_t h) const {
+    for (uint8_t i = 0; i < activeScoCount; ++i) if (scoHandles[i] == h) return true;
+    return false;
+  }
+  void addScoHandle(uint16_t h) {
+    if (!isActiveScoHandle(h) && activeScoCount < kMaxScoHandles) scoHandles[activeScoCount++] = h;
+  }
+  void removeScoHandle(uint16_t h) {
+    for (uint8_t i = 0; i < activeScoCount; ++i)
+      if (scoHandles[i] == h) { scoHandles[i] = scoHandles[--activeScoCount]; return; }
+  }
+  static bool isHandledBroadcomVsc(uint16_t op) {
+    return op == 0xfc01u || op == 0xfc1cu || op == 0xfc1eu || op == 0xfc5au || op == 0xfc79u || op == 0xfc7eu || (op >= 0xfd48u && op <= 0xfd4eu);
+  }
   void observeInterceptedVsc(uint16_t op, uint8_t plen) {
     if ((op >> 10) != 0x3fu || isHandledBroadcomVsc(op)) return;
     for (size_t i = 0; i < unknownVscCount; ++i) if (unknownVsc[i].opcode == op) { ++unknownVsc[i].count; unknownVsc[i].lastLen = plen; return; }
@@ -56,18 +73,43 @@ struct ErhaiBtAudioStats {
   void observeTx(const uint8_t *f, size_t n) {
     if (!f || !n) return;
     if (f[0] == 0x02u) { ++txAclPackets; if (n > maxTxAclBytes) maxTxAclBytes = uint32_t(n); } else if (f[0] == 0x03u) ++txScoPackets;
-    else if (f[0] == 0x01u && n >= 4u) { const uint16_t op = uint16_t(f[1]) | (uint16_t(f[2]) << 8); if (op == 0x0428u) ++scoSetupLegacy; else if (op == 0x043du) { ++scoSetupEnhanced; if (f[3] >= 52u && n >= 56u) { lastScoInPath = f[54]; lastScoOutPath = f[55]; } } }
+    else if (f[0] == 0x01u && n >= 4u) {
+      const uint16_t op = uint16_t(f[1]) | (uint16_t(f[2]) << 8);
+      if (op == 0x0c03u) { activeScoCount = 0; scoMtu = 0; scoTotalPkts = 0; }
+      else if (op == 0x0428u || op == 0x0429u) ++scoSetupLegacy;
+      else if (op == 0x043du) { ++scoSetupEnhanced; if (f[3] >= 52u && n >= 56u) { lastScoInPath = f[54]; lastScoOutPath = f[55]; } }
+      else if (op == 0x043eu) { ++scoSetupEnhanced; if (f[3] >= 56u && n >= 60u) { lastScoInPath = f[58]; lastScoOutPath = f[59]; } }
+    }
   }
   void observeRx(uint8_t t, const uint8_t *p, size_t n) {
     if (!p || !n) return;
     if (t == 0x02u) { ++rxAclPackets; if (n > maxRxAclBytes) maxRxAclBytes = uint32_t(n); } else if (t == 0x03u) ++rxScoPackets;
-    else if (t == 0x04u && n >= 12u && p[0] == 0x2cu) { ++scoConnCompletes; lastScoStatus = p[2]; lastScoLinkType = p[11]; }
+    else if (t == 0x04u && n >= 3u) {
+      if (p[0] == 0x2cu && n >= 12u) {
+        ++scoConnCompletes; lastScoStatus = p[2]; lastScoLinkType = p[11];
+        if (p[2] == 0x00u) addScoHandle((uint16_t(p[3]) | (uint16_t(p[4]) << 8)) & 0x0fffu);
+      } else if (p[0] == 0x05u && n >= 6u && p[2] == 0x00u) {
+        removeScoHandle((uint16_t(p[3]) | (uint16_t(p[4]) << 8)) & 0x0fffu);
+      } else if (p[0] == 0x13u) {
+        const uint8_t num = p[2];
+        for (uint8_t i = 0; i < num && size_t(3u + 4u * i + 3u) < n; ++i) {
+          const size_t o = 3u + 4u * size_t(i);
+          if (isActiveScoHandle((uint16_t(p[o]) | (uint16_t(p[o + 1u]) << 8)) & 0x0fffu))
+            scoNocpPackets += uint16_t(p[o + 2u]) | (uint16_t(p[o + 3u]) << 8);
+        }
+      } else if (p[0] == 0x0eu && n >= 13u && p[3] == 0x05u && p[4] == 0x10u && p[5] == 0x00u) {
+        scoMtu = p[8]; scoTotalPkts = uint16_t(p[11]) | (uint16_t(p[12]) << 8);
+      }
+    }
   }
   static size_t clampLen(int n, size_t cap) { return n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1u) : 0u; }
-  size_t formatAudioStats(char *buf, size_t cap) const {
-    return (!buf || !cap) ? 0 : clampLen(snprintf(buf, cap, "tx_acl=%llu rx_acl=%llu max_acl=%u/%u tx_sco=%llu rx_sco=%llu sco_cmd=%llu/%llu path=%02x/%02x sco_cc=%llu st=%02x lt=%02x",
+  size_t formatAudioStats(char *buf, size_t cap, uint64_t scoPathRewrites = 0, uint64_t scoDroppedTx = 0, bool wbs = false) const {
+    return (!buf || !cap) ? 0 : clampLen(snprintf(buf, cap,
+        "tx_acl=%llu rx_acl=%llu max_acl=%u/%u tx_sco=%llu rx_sco=%llu sco_cmd=%llu/%llu path=%02x/%02x sco_cc=%llu st=%02x lt=%02x act=%u mtu=%u/%u nocp=%llu rw=%llu drop=%llu wbs=%u",
         (unsigned long long)txAclPackets, (unsigned long long)rxAclPackets, maxTxAclBytes, maxRxAclBytes, (unsigned long long)txScoPackets, (unsigned long long)rxScoPackets,
-        (unsigned long long)scoSetupLegacy, (unsigned long long)scoSetupEnhanced, lastScoInPath, lastScoOutPath, (unsigned long long)scoConnCompletes, lastScoStatus, lastScoLinkType), cap);
+        (unsigned long long)scoSetupLegacy, (unsigned long long)scoSetupEnhanced, lastScoInPath, lastScoOutPath, (unsigned long long)scoConnCompletes, lastScoStatus, lastScoLinkType,
+        unsigned(activeScoCount), unsigned(scoMtu), unsigned(scoTotalPkts), (unsigned long long)scoNocpPackets,
+        (unsigned long long)scoPathRewrites, (unsigned long long)scoDroppedTx, unsigned(wbs)), cap);
   }
   size_t formatUnknownVsc(char *buf, size_t cap) const {
     if (!buf || !cap) { return 0; } if (!unknownVscCount) { return clampLen(snprintf(buf, cap, "none"), cap); }
@@ -120,16 +162,16 @@ struct ErhaiBtUartIrq {
     if (!policy.enabled || policy.attached) return kIOReturnSuccess;
     uint64_t router = 0; const IOReturn rc = armcpu_spi_attach(kSpiUart14 + 32u, false, onIrq, this, &rb, &router); policy.attached = rc == kIOReturnSuccess; return rc;
   }
-  bool sleepIfIdle(bool canSleep, uint32_t obs, bool active, bool rxPending) {
+  bool sleepIfIdle(bool canSleep, uint32_t obs, bool active, bool rxPending, bool scoActive = false) {
     return wake.waitIfIdle(canSleep, obs, rxPending,
       [&]() -> bool { if (!lock || !policy.irqUsable()) { return false; } const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock); const bool ok = (seVa && policy.irqUsable()) && (armed = ErhaiBtGeniIrqOps::arm([&](uint32_t r) { return mmioRd(seVa + r); }, [&](uint32_t r, uint32_t v) { mmioWr(seVa + r, v); }, savedSIrqEn, hasSavedSIrqEn)); IOSimpleLockUnlockEnableInterrupt(lock, s); return ok; },
       [&] { return seVa && (mmioRd(seVa + kRxFifoStatus) & kRxWordsMask); },
-      [&](bool irqArmed) { uint64_t dl = 0; clock_interval_to_deadline(policy.waitMs(irqArmed, active), kMillisecondScale, &dl); return assert_wait_deadline(static_cast<event_t>(wakeEvent), THREAD_UNINT, dl) == THREAD_WAITING; },
+      [&](bool irqArmed) { uint64_t dl = 0; clock_interval_to_deadline(policy.waitMs(irqArmed, active, scoActive), kMillisecondScale, &dl); return assert_wait_deadline(static_cast<event_t>(wakeEvent), THREAD_UNINT, dl) == THREAD_WAITING; },
       [&] { IOLockUnlock(wakeLock); }, [&] { thread_block(THREAD_CONTINUE_NULL); }, [&] { IOLockLock(wakeLock); }, [&] { clear_wait(current_thread(), THREAD_AWAKENED); }, [&] { mask(false); });
   }
-  void publish(IOService *svc, const ErhaiBtAudioStats &st) const {
+  void publish(IOService *svc, const ErhaiBtAudioStats &st, uint64_t scoPathRewrites = 0, uint64_t scoDroppedTx = 0, bool wbs = false) const {
     svc->setProperty("piano-bt-irq-active", policy.irqUsable()); svc->setProperty("piano-bt-irq-count", __atomic_load_n(&policy.irqCount, __ATOMIC_RELAXED), 64); svc->setProperty("piano-bt-irq-strays", __atomic_load_n(&policy.strayCount, __ATOMIC_RELAXED), 64);
-    char aBuf[256], vBuf[256]; st.formatAudioStats(aBuf, sizeof aBuf); st.formatUnknownVsc(vBuf, sizeof vBuf); svc->setProperty("piano-bt-audio-stats", aBuf); svc->setProperty("piano-bt-unknown-vsc", vBuf);
+    char aBuf[320], vBuf[256]; st.formatAudioStats(aBuf, sizeof aBuf, scoPathRewrites, scoDroppedTx, wbs); st.formatUnknownVsc(vBuf, sizeof vBuf); svc->setProperty("piano-bt-audio-stats", aBuf); svc->setProperty("piano-bt-unknown-vsc", vBuf);
   }
 };
 #endif
