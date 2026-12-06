@@ -453,6 +453,8 @@ def video_driver():
             '-i', video / 'erhai-video.patch')
         run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
             '-i', video / 'hw-encode-h264.patch')
+        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
+            '-i', video / 'hw-encode-hevc.patch')
         run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
             PROJECT / 'pins/vendor-firmware.lock.toml', root / 'ErhaiVideoBoard.h')
         package = root / 'package'
