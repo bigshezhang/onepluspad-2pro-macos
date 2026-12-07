@@ -193,7 +193,9 @@ Native build inputs
   and metal-runtime-worker-start port UniXNU/AdrenoMetal (MIT)
   545f65bf3395ad80407faffc13aec7bf98e458d9 and
   bfb49d4e7230e03898a51dea0d51c2ba79e69645; metal-compositor-worker-adapt
-  fits them to the pinned metal2vulkan. The native Turnip tree is
+  fits them to the pinned metal2vulkan. The Metal patch
+  metal-purgeable-placement-arc ports UniXNU/AdrenoMetal (MIT)
+  b077ca6e4ea58119f12c3a5ace4075f52132b988. The native Turnip tree is
   Mesa (MIT) 6faf5977d56fb4d7b859a6047590e30b2573f811 from
   https://gitlab.freedesktop.org/mesa/mesa with the series in
   userland/turnip/patches (MIT, as the Mesa files). The series imports the

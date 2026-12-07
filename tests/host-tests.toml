@@ -1021,6 +1021,23 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "metal-purgeable-placement-arc"
+paths = [
+  "userland/metal/patches/metal-purgeable-placement-arc.patch",
+  "tests/metal/test_purgeable_placement_arc.rs",
+  "tools/build-support/metal.py",
+]
+run = '''
+PATCH="$PWD/userland/metal/patches/metal-purgeable-placement-arc.patch"
+grep -q "object: Option<Arc<T>>" "$PATCH"
+grep -q "Placed(Arc<T>)" "$PATCH"
+grep -q "slot.object.as_ref()" "$PATCH"
+grep -q "pub trait Kind: Sized + Send + Sync" "$PATCH"
+rustc --edition 2021 --test tests/metal/test_purgeable_placement_arc.rs -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "turnip-error-contract"
 paths = [
   "userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch",
