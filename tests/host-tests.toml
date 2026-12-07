@@ -201,13 +201,47 @@ paths = ["drivers/soc/dp/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp drivers/soc/dp/tests/wcd_port.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "gpu-retired-fence-memstore"
+paths = ["drivers/soc/gpu/", "userland/turnip/patches/0052-turnip-darwin-retired-fence-memstore.patch"]
+run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/gpu/tests/retired-fence-memstore.cpp -lpthread -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "gpu-retired-fence-memstore-a830"
+paths = ["drivers/soc/gpu/", "pins/gpu.lock.toml"]
+needs = ["BUILD"]
+run = '''
+c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
+git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
+  patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
+done
+a="$OUT/package/PianoA830/adreno830"
+k="$OUT/package/PianoA830/kits"
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
+c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DGPU_TEST_WITH_A830FENCE \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem "$OUT/package/include" -isystem "$a/platform/sm8750" \
+  -c drivers/soc/gpu/tests/retired-fence-memstore.cpp -o "$OUT/obj/retired-fence-memstore.o"
+for s in A830Fence A830Irq Adreno830Status tests/A830HostSched; do
+  c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -I"$OUT/package/include" -I"$a/platform/sm8750" \
+    -c "$a/$s.cpp" -o "$OUT/obj/$(basename "$s").o"
+done
+c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
+ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
+'''
+
+[[test]]
 name = "gpu-bin-selection"
 paths = ["drivers/soc/gpu/", "pins/gpu.lock.toml"]
 needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -223,7 +257,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -245,7 +279,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -279,7 +313,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -320,7 +354,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -352,7 +386,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -373,7 +407,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -1025,6 +1059,7 @@ name = "turnip-error-contract"
 paths = [
   "userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch",
   "userland/turnip/patches/0049-turnip-darwin-fence-and-transport-errors.patch",
+  "userland/turnip/patches/0050-turnip-darwin-retired-fence-memstore.patch",
   "tests/turnip/test_error_contract.cpp",
 ]
 run = '''
@@ -1051,7 +1086,7 @@ lines = src.splitlines(keepends=True)
 
 RET_PREFIXES = (
     "static void", "static void *", "static bool", "static int", "static VkResult",
-    "static kern_return_t", "static inline int", "static inline bool",
+    "static kern_return_t", "static inline void", "static inline int", "static inline bool",
     "static struct darwin_va_hole *", "static const char *", "bool", "VkResult",
     'extern "C" __attribute__((visibility("default"))) bool', "void",
 )
@@ -1087,6 +1122,8 @@ chunks = [
     "static VkResult darwin_collect_retired(struct tu_device *dev);\n",
     extract_block(lines, r"^darwin_fence_within_quarter_ring\("),
     extract_block(lines, r"^dw_clear_retired_watermarks\("),
+    extract_block(lines, r"^dw_fence_sync_epoch\("),
+    extract_block(lines, r"^dw_fence_poll_memstore\("),
     extract_block(lines, r"^dw_wait_fence_raw\("),
     extract_block(lines, r"^dw_wait_fence_locked_free\("),
     extract_block(lines, r"^darwin_queue_wait_fence\("),
