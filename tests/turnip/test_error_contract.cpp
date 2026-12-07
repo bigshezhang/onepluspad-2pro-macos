@@ -90,6 +90,7 @@ enum VkResult {
 };
 
 typedef uint32_t VkMemoryPropertyFlags;
+enum { VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002u };
 
 enum tu_bo_alloc_flags {
    TU_BO_ALLOC_NO_FLAGS = 0,
@@ -848,6 +849,7 @@ struct darwin_retire_state {
    dispatch_queue_t trim_queue;
    dispatch_source_t trim_timer;
    bool trim_armed;
+   uint64_t last_alloc_ns;
    struct tu_device *dev;
    uint64_t timeline_seq;
    bool fence_watcher_started;
@@ -896,7 +898,7 @@ static void darwin_ask_reclaim(struct darwin_retire_state *retire) {
    notify_post("org.unixnu.piano.gpu-reclaim");
 }
 static bool darwin_past_bo_limit(struct tu_device *, uint64_t, const char *) { return false; }
-static bool darwin_cache_get(struct darwin_retire_state *, uint64_t, bool, bool, struct darwin_cached_bo *) { return false; }
+static bool darwin_cache_get(struct darwin_retire_state *, uint64_t, bool, bool, bool, struct darwin_cached_bo *) { return false; }
 static void darwin_note_large_bo(struct tu_device *, uint64_t) {}
 static struct tu_bo *tu_device_lookup_bo(struct tu_device *, uint32_t handle) { return &g_bo_slots[handle]; }
 static const char *tu_debug_bos_add(struct tu_device *, uint64_t, const char *name) { return name; }

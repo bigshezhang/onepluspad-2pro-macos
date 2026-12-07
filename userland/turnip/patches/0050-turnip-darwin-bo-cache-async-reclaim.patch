@@ -1,0 +1,302 @@
+SPDX-License-Identifier: MIT
+Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+
+Sampling WindowServer at 120 Hz showed 202/206 active Turnip samples in BO cache
+aging, CPU mapping, and retire->lock contention (63 in darwin_cache_age ->
+IOConnectUnmapMemory64, 60 of them synchronously inside darwin_bo_init; 124 in
+tu_cs_reserve_space -> darwin_bo_map -> IOConnectMapMemory64; 13 waiting on
+retire->lock).
+
+Run aging only on retire->trim_timer when present, drop retire->lock across
+IOConnectUnmapMemory64 / BoCpuUnmap / BoFree during cache age/flush eviction
+(advancing e.stamp on VK_NOT_READY and continuing past busy entries instead of
+aborting the sweep, and tracking eviction count in darwin_reap_and_flush_one so
+capacity recovery stays exact across unlocked flushes), keep budget-capped small
+BOs (<= 1 MiB) warm while actively allocating (still returning all BOs once idle
+or under pressure/reclaim), and prefer matching CPU-view state in
+darwin_cache_get().
+
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -291,6 +291,7 @@
+    dispatch_queue_t trim_queue;
+    dispatch_source_t trim_timer;
+    bool trim_armed;
++   uint64_t last_alloc_ns;   /* os_time_get_nano() of the last cache lookup: small BOs stay warm while active */
+    struct tu_device *dev;
+    /* Timeline WAIT_ANY support (protected by dev->submit_mutex): avoids Mesa's busy-spin fallback
+     * when waiting on GPU timeline fences alongside host-signaled wake semaphores. */
+@@ -891,22 +892,22 @@
+ }
+ 
+ /* Hands the CPU lease, the kernel allocation and the GPU range of a BO back. VK_NOT_READY: the kernel still holds it (retry later);
+- * anything else is final (an unexpected kernel status loses the device). Called under retire->lock. */
++ * anything else is final (an unexpected kernel status loses the device). Safe to call without retire->lock. */
+ static VkResult
+-darwin_release_native(struct tu_device *dev, struct darwin_retire_state *retire, uint64_t handle, uint64_t iova,
++darwin_release_native(struct tu_device *dev, uint64_t handle, uint64_t iova,
+                       uint64_t size, void **mapping, uint32_t *token)
+ {
+    if (*token) {
+       if (*mapping) {
+          kern_return_t kr = IOConnectUnmapMemory64(dw.conn, *token, mach_task_self(), (mach_vm_address_t)(uintptr_t)*mapping);
+          if (kr != KERN_SUCCESS)
+-            return retire->failure = vk_device_set_lost(&dev->vk, "deferred CPU unmap failed: 0x%x", kr);
++            return vk_device_set_lost(&dev->vk, "deferred CPU unmap failed: 0x%x", kr);
+          *mapping = NULL;
+       }
+       NativeAdrenoAbiBoCpuUnmap undo = {.handle = handle, .token = *token};
+       kern_return_t kr = dw_call(NativeAdrenoMethodBoCpuUnmap, &undo, sizeof(undo), NULL, 0);
+       if (kr != KERN_SUCCESS)
+-         return retire->failure = vk_device_set_lost(&dev->vk, "deferred CPU lease release failed: 0x%x", kr);
++         return vk_device_set_lost(&dev->vk, "deferred CPU lease release failed: 0x%x", kr);
+       *token = 0;
+    }
+    NativeAdrenoAbiBoFree release = {.handle = handle};
+@@ -914,7 +915,7 @@
+    if (kr == kIOReturnBusy)
+       return VK_NOT_READY;
+    if (kr != KERN_SUCCESS)
+-      return retire->failure = vk_device_set_lost(&dev->vk, "deferred BoFree failed: 0x%x", kr);
++      return vk_device_set_lost(&dev->vk, "deferred BoFree failed: 0x%x", kr);
+    darwin_free_iova(dev, iova, size);
+    return VK_SUCCESS;
+ }
+@@ -996,9 +997,14 @@
+ darwin_cache_evict(struct tu_device *dev, struct darwin_retire_state *retire, unsigned at)
+ {
+    struct darwin_cached_bo *e = &retire->cache[at];
+-   VkResult result = darwin_release_native(dev, retire, e->handle, e->iova, e->size, &e->mapping, &e->token);
+-   if (result != VK_SUCCESS)
++   VkResult result = darwin_release_native(dev, e->handle, e->iova, e->size, &e->mapping, &e->token);
++   if (result == VK_NOT_READY)
+       return result;
++   if (result != VK_SUCCESS) {
++      if (retire->failure == VK_SUCCESS)
++         retire->failure = result;
++      return retire->failure;
++   }
+    retire->cache_bytes -= e->size;
+    if (darwin_small(e->size))
+       retire->small_bytes -= e->size;
+@@ -1007,6 +1013,48 @@
+    return VK_SUCCESS;
+ }
+ 
++/* Detaches retire->cache[at] under retire->lock and drops the lock across IOConnectUnmapMemory64
++ * / BoCpuUnmap / BoFree so other threads do not stall on retire->lock during VM unmaps. Callers
++ * must not hold pointers or indices into retire->entries or retire->cache across the call.
++ * On VK_NOT_READY the entry is reinserted with a fresh stamp (> caller cutoff) so flush/age loops
++ * can skip it and continue releasing remaining eligible BOs without re-picking the busy entry. */
++static VkResult
++darwin_cache_evict_unlocked(struct tu_device *dev, struct darwin_retire_state *retire, unsigned at)
++{
++   struct darwin_cached_bo e = retire->cache[at];
++   retire->cache_bytes -= e.size;
++   if (darwin_small(e.size))
++      retire->small_bytes -= e.size;
++   retire->cache[at] = retire->cache[--retire->cache_count];
++   pthread_mutex_unlock(&retire->lock);
++   VkResult result = darwin_release_native(dev, e.handle, e.iova, e.size, &e.mapping, &e.token);
++   pthread_mutex_lock(&retire->lock);
++   if (result == VK_SUCCESS) {
++      ++retire->cache_stats.evictions;
++   } else if (result == VK_NOT_READY) {
++      if (retire->cache_count == retire->cache_capacity) {
++         const unsigned cap = retire->cache_capacity ? retire->cache_capacity * 2 : 64;
++         struct darwin_cached_bo *grown = (struct darwin_cached_bo *)realloc(retire->cache, cap * sizeof(*grown));
++         if (grown) {
++            retire->cache = grown;
++            retire->cache_capacity = cap;
++         }
++      }
++      if (retire->cache_count < retire->cache_capacity) {
++         e.stamp = ++retire->cache_stamp;
++         retire->cache[retire->cache_count++] = e;
++         retire->cache_bytes += e.size;
++         if (darwin_small(e.size))
++            retire->small_bytes += e.size;
++      } else if (retire->failure == VK_SUCCESS) {
++         retire->failure = vk_device_set_lost(&dev->vk, "BO cache cannot grow to retain busy eviction");
++      }
++   } else if (retire->failure == VK_SUCCESS) {
++      retire->failure = result;
++   }
++   return result;
++}
++
+ /* The most bytes the cache keeps (TU_DARWIN_BO_CACHE_MB, 96 by default; 0: no limit, as before): past it the least recently cached BOs
+  * go as one is put. On a virtual GPU every cached BO is wired guest memory, and memory pressure alone never reached the cache there: the
+  * iPadOS 27 render server's cache grew to 434 MiB over a minute of page swipes at 2048x2732 (BOs of every size a frame frees, the
+@@ -1066,10 +1114,13 @@
+    return true;
+ }
+ 
+-/* The most recently cached BO of a class (its pages are the warmest). A BO the caller needs zeroed must have a CPU view to zero it by. */
++/* The most recently cached BO of a class (its pages are the warmest). A BO the caller needs zeroed must have a CPU view to zero it by;
++ * otherwise prefer matching CPU-view state so host-visible allocations reuse mapped BOs and GPU-only ones do not steal them. */
+ static bool
+-darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool need_mapping, struct darwin_cached_bo *out)
++darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool need_mapping,
++                 bool want_mapping, struct darwin_cached_bo *out)
+ {
++   retire->last_alloc_ns = os_time_get_nano();
+    ++retire->cache_stats.lookups;
+    const bool small = darwin_small(size);
+    if (small)
+@@ -1077,11 +1128,16 @@
+    int best = -1;
+    for (unsigned i = 0; i < retire->cache_count; ++i) {
+       const struct darwin_cached_bo *e = &retire->cache[i];
+-      /* The class asked for, or a BO up to a quarter larger (the smallest such, then the most recent). */
+-      if (e->size >= size && e->size - size <= size / 4 && e->read_only == read_only && (!need_mapping || e->mapping) &&
+-          (best < 0 || e->size < retire->cache[best].size ||
+-           (e->size == retire->cache[best].size && e->stamp > retire->cache[best].stamp)))
+-         best = (int)i;
++      if (e->size < size || e->size - size > size / 4 || e->read_only != read_only || (need_mapping && !e->mapping))
++         continue;
++      if (best >= 0) {
++         const struct darwin_cached_bo *b = &retire->cache[best];
++         const bool e_match = !!e->mapping == want_mapping;
++         const bool b_match = !!b->mapping == want_mapping;
++         if (e_match != b_match ? !e_match : (e->size != b->size ? e->size > b->size : e->stamp <= b->stamp))
++            continue;
++      }
++      best = (int)i;
+    }
+    if (best >= 0) {
+       *out = retire->cache[best];
+@@ -1103,9 +1159,26 @@
+ darwin_cache_flush(struct tu_device *dev, struct darwin_retire_state *retire)
+ {
+    bool any = retire->cache_count != 0;
+-   for (unsigned i = retire->cache_count; i-- > 0;)
+-      if (darwin_cache_evict(dev, retire, i) != VK_SUCCESS && retire->failure != VK_SUCCESS)
++   const uint64_t cutoff = retire->cache_stamp;
++   for (;;) {
++      int victim = -1;
++      for (unsigned i = 0; i < retire->cache_count; ++i) {
++         if (retire->cache[i].stamp <= cutoff) {
++            victim = (int)i;
++            break;
++         }
++      }
++      if (victim < 0)
+          break;
++      VkResult evicted = darwin_cache_evict_unlocked(dev, retire, (unsigned)victim);
++      if (evicted == VK_NOT_READY) {
++         if (retire->failure != VK_SUCCESS)
++            break;
++         continue;
++      }
++      if (evicted != VK_SUCCESS)
++         break;
++   }
+    if (any)
+       ++retire->cache_stats.flushes;
+    return any;
+@@ -1134,7 +1207,11 @@
+    return age;
+ }
+ 
+-/* 0009: called under retire->lock. The cached BOs older than the age go back to the kernel. */
++/* 0009: called under retire->lock. The cached BOs older than the age go back to the kernel.
++ * While the device is actively allocating, keep small BOs (<= 1 MiB, already bounded by
++ * darwin_cache_small_budget) warm so LIFO reuse does not churn CPU-mapped command-stream BOs
++ * through IOConnectUnmapMemory64 / IOConnectMapMemory64 every age interval; once idle for `age`,
++ * every cached BO goes back. */
+ static void
+ darwin_cache_age(struct tu_device *dev, struct darwin_retire_state *retire)
+ {
+@@ -1142,10 +1219,30 @@
+    if (!age || !retire->cache_count)
+       return;
+    const uint64_t now = os_time_get_nano();
+-   for (unsigned i = retire->cache_count; i-- > 0;) {
+-      const struct darwin_cached_bo *e = &retire->cache[i];
+-      if (now - e->cached_ns >= age && darwin_cache_evict(dev, retire, i) == VK_SUCCESS)
+-         ++retire->cache_stats.aged;
++   const bool active = retire->last_alloc_ns &&
++                       (now <= retire->last_alloc_ns || now - retire->last_alloc_ns < age);
++   const uint64_t cutoff = retire->cache_stamp;
++   for (;;) {
++      int victim = -1;
++      for (unsigned i = 0; i < retire->cache_count; ++i) {
++         const struct darwin_cached_bo *e = &retire->cache[i];
++         if (e->stamp <= cutoff && !(active && darwin_small(e->size)) &&
++             now >= e->cached_ns && now - e->cached_ns >= age) {
++            victim = (int)i;
++            break;
++         }
++      }
++      if (victim < 0)
++         break;
++      VkResult evicted = darwin_cache_evict_unlocked(dev, retire, (unsigned)victim);
++      if (evicted == VK_NOT_READY) {
++         if (retire->failure != VK_SUCCESS)
++            break;
++         continue;
++      }
++      if (evicted != VK_SUCCESS)
++         break;
++      ++retire->cache_stats.aged;
+    }
+ }
+ 
+@@ -1279,11 +1376,14 @@
+          }
+       }
+       if (ready && !(bo->cacheable && darwin_cache_put(dev, retire, bo))) {
+-         VkResult released = darwin_release_native(dev, retire, bo->handle, bo->iova, bo->size, &bo->mapping, &bo->token);
++         VkResult released = darwin_release_native(dev, bo->handle, bo->iova, bo->size, &bo->mapping, &bo->token);
+          if (released == VK_NOT_READY)
+             ready = false;   /* the kernel still holds it: try again at the next sweep */
+-         else if (released != VK_SUCCESS)
+-            return released;
++         else if (released != VK_SUCCESS) {
++            if (retire->failure == VK_SUCCESS)
++               retire->failure = released;
++            return retire->failure;
++         }
+       }
+       if (ready) {
+          ++retire->reaped;
+@@ -1307,7 +1407,8 @@
+    VkResult result = darwin_reap_locked(dev, retire);
+    if (result == VK_SUCCESS) {
+       darwin_cache_trim(dev, retire);
+-      darwin_cache_age(dev, retire);   /* 0009 */
++      if (!retire->trim_timer)
++         darwin_cache_age(dev, retire);   /* fallback when no idle-trim timer exists */
+    }
+    pthread_mutex_unlock(&retire->lock);
+    return result;
+@@ -1355,6 +1456,7 @@
+    const uint64_t before_va = darwin_conn_va.used;
+    pthread_mutex_unlock(&darwin_va_lock);
+    const unsigned before_held = r->count + r->cache_count;
++   const uint64_t before_evictions = r->cache_stats.evictions;
+ 
+    VkResult collected = darwin_reap_locked(d, r);
+    if (collected == VK_SUCCESS)
+@@ -1365,7 +1467,7 @@
+    pthread_mutex_unlock(&darwin_va_lock);
+    const unsigned after_held = r->count + r->cache_count;
+ 
+-   if (after_va < before_va || after_held < before_held)
++   if (after_va < before_va || after_held < before_held || r->cache_stats.evictions > before_evictions)
+       *reclaimed = true;
+ 
+    if (collected != VK_SUCCESS && r->failure == VK_SUCCESS)
+@@ -1715,8 +1817,10 @@
+    bool reused = false;
+    if (cacheable) {
+       struct darwin_cached_bo hit;
++      const bool need_mapping = !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE);
++      const bool want_mapping = need_mapping || !!(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+       pthread_mutex_lock(&retire->lock);
+-      reused = darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE), &hit);
++      reused = darwin_cache_get(retire, alloc_size, read_only, need_mapping, want_mapping, &hit);
+       pthread_mutex_unlock(&retire->lock);
+       if (reused) {
+          handle = hit.handle;
