@@ -1,0 +1,308 @@
+SPDX-License-Identifier: MIT
+Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 4c7c554fe66237eb57199c7452d1933d41e1916f
+Authors: Leo Zhang, 2026-12-07
+
+Cache MTLCompilerService replies in sandbox-permitted per-owner Metal paths
+($DARWIN_USER_CACHE_DIR/<owner>/com.apple.metal/<owner>/libraries<decimal>.data)
+using a lossless 256-bit decimal encoding of the existing SHA-256 reply key and
+a flock-guarded atomic <name>.tmp + rename write, while preserving WindowServer
+system-cache priming, per-user shared caches, and legacy SHA256.reply fallbacks.
+
+diff --git a/SandboxShaderCache.h b/SandboxShaderCache.h
+new file mode 100644
+--- /dev/null
++++ b/SandboxShaderCache.h
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: MIT
++// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 4c7c554fe66237eb57199c7452d1933d41e1916f
++// Sandbox-permitted MTLCompilerService reply cache path selection, lossless 256-bit
++// decimal library naming, and locked atomic temporary-file writes.
++#pragma once
++
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <string>
++#include <vector>
++
++struct SandboxShaderCacheDir {
++    std::string path;
++    bool useMetalName;
++    bool worldReadable;
++};
++
++inline bool sandboxShaderCacheValidOwner(const std::string &owner) {
++    return !owner.empty() && owner.find('/') == std::string::npos &&
++           owner != "." && owner != "..";
++}
++
++inline std::string sandboxShaderCacheTrimSlash(std::string dir) {
++    while (dir.size() > 1 && dir.back() == '/')
++        dir.pop_back();
++    return dir;
++}
++
++inline std::vector<SandboxShaderCacheDir> sandboxShaderCacheDirectories(
++    int systemCacheState,
++    const std::string &cacheRoot,
++    const std::string &sharedDir,
++    const std::string &darwinUserCache,
++    const std::string &owner,
++    const std::string &legacyCachesDir) {
++    std::vector<SandboxShaderCacheDir> dirs;
++    auto add = [&](std::string path, bool useMetalName, bool worldReadable) {
++        if (path.empty())
++            return;
++        path = sandboxShaderCacheTrimSlash(std::move(path));
++        for (const auto &existing : dirs) {
++            if (existing.path == path)
++                return;
++        }
++        dirs.push_back({std::move(path), useMetalName, worldReadable});
++    };
++
++    // The process filling the system cache keeps replies there (world-readable) so every process can read them.
++    if (systemCacheState == 2 && !cacheRoot.empty())
++        add(sandboxShaderCacheTrimSlash(cacheRoot) + "/native-metal-shaders", false, true);
++
++    // Unsandboxed processes share one per-user cache; sandboxed processes have sharedDir empty.
++    if (!sharedDir.empty())
++        add(sandboxShaderCacheTrimSlash(sharedDir) + "/native-metal-shaders", false, false);
++
++    // Chromium/WebKit restricted GPU profiles permit Apple-shaped Metal library names under the per-owner cache.
++    const bool validUserCache = !darwinUserCache.empty() && darwinUserCache[0] == '/';
++    const std::string userCache = validUserCache ? sandboxShaderCacheTrimSlash(darwinUserCache) : std::string();
++    if (validUserCache && sandboxShaderCacheValidOwner(owner))
++        add(userCache + "/" + owner + "/com.apple.metal/" + owner, true, false);
++
++    if (!cacheRoot.empty())
++        add(sandboxShaderCacheTrimSlash(cacheRoot) + "/native-metal-shaders", false, false);
++
++    if (validUserCache)
++        add(userCache + "/native-metal-shaders", false, false);
++
++    if (!legacyCachesDir.empty() && legacyCachesDir[0] == '/')
++        add(sandboxShaderCacheTrimSlash(legacyCachesDir) + "/native-metal-shaders", false, false);
++
++    return dirs;
++}
++
++// Re-encode all 256 bits of the 64-hex-char SHA-256 key as decimal for sandbox-permitted Metal names.
++inline std::string sandboxShaderCacheFilename(const std::string &replyName, bool useMetalName) {
++    if (!useMetalName)
++        return replyName;
++    if (replyName.size() < 64)
++        return {};
++    uint8_t digits[78] = {};   // Least significant first; 2^256 - 1 has 78 decimal digits.
++    size_t length = 1;
++    for (size_t i = 0; i < 64; i++) {
++        const char c = replyName[i];
++        unsigned carry = 0;
++        if (c >= '0' && c <= '9') carry = (unsigned)(c - '0');
++        else if (c >= 'a' && c <= 'f') carry = (unsigned)(c - 'a' + 10);
++        else if (c >= 'A' && c <= 'F') carry = (unsigned)(c - 'A' + 10);
++        else return {};
++        for (size_t j = 0; j < length; j++) {
++            const unsigned value = 16u * digits[j] + carry;
++            digits[j] = (uint8_t)(value % 10u);
++            carry = value / 10u;
++        }
++        while (carry) {
++            if (length >= sizeof digits)
++                return {};
++            digits[length++] = (uint8_t)(carry % 10u);
++            carry /= 10u;
++        }
++    }
++    std::string decimal(length, '0');
++    for (size_t i = 0; i < length; i++)
++        decimal[i] = (char)('0' + digits[length - i - 1]);
++    return "libraries" + decimal + ".data";
++}
++
++inline int sandboxShaderCacheOpenMetalTemporary(const char *path) {
++    // All writers of this key share one permitted temporary name. Hold flock through rename.
++    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
++    if (fd < 0)
++        return -1;
++    struct stat opened = {}, named = {};
++    // A competing writer may have renamed this inode after we opened it.
++    if (flock(fd, LOCK_EX | LOCK_NB) == 0 && fstat(fd, &opened) == 0 &&
++        S_ISREG(opened.st_mode) && opened.st_nlink == 1 &&
++        lstat(path, &named) == 0 && opened.st_dev == named.st_dev &&
++        opened.st_ino == named.st_ino && ftruncate(fd, 0) == 0)
++        return fd;
++    close(fd);
++    return -1;
++}
++
++inline bool sandboxShaderCacheWriteAtomic(const std::string &destination,
++                                          bool useMetalName,
++                                          bool worldReadable,
++                                          const void *bytes,
++                                          size_t length) {
++    if (destination.empty() || !bytes || !length)
++        return false;
++    std::string temporary = destination + (useMetalName ? ".tmp" : ".XXXXXX");
++    if (temporary.size() >= PATH_MAX)
++        return false;
++    const int fd = useMetalName
++        ? sandboxShaderCacheOpenMetalTemporary(temporary.c_str())
++        : mkstemp(temporary.data());
++    if (fd < 0)
++        return false;
++    FILE *stream = fdopen(fd, "wb");
++    bool ready = stream && fwrite(bytes, 1, length, stream) == length && fflush(stream) == 0;
++    if (ready && worldReadable)
++        ready = fchmod(fd, 0644) == 0;
++    const bool saved = ready && rename(temporary.c_str(), destination.c_str()) == 0;
++    if (!saved)
++        unlink(temporary.c_str());
++    if (stream)
++        fclose(stream);
++    else
++        close(fd);
++    return saved;
++}
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -47,6 +47,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <sys/file.h>
+ #include <sys/stat.h>
+ #include <xpc/xpc.h>
+ #include "OopCompilerHelpers.h"
+@@ -56,6 +57,7 @@
+ #include "SurfaceImportCache.h"
+ #include "bridge/NativeMetalObjects.h"
+ #include "SharedShaderCache.h"
++#include "SandboxShaderCache.h"
+ #include "QueuePriority.h"
+ #include "RenderWorkerScheduling.h"
+ #include "NativeBridgeMetalFrontend.h"
+@@ -877,26 +879,22 @@
+  strlcat(name,".reply",sizeof name);
+  return @(name);
+ }
+-static NSString *shaderCachePath(NSString *name) {
+- static NSString *directory;
++static const std::vector<SandboxShaderCacheDir> &shaderCacheDirectories() {
++ static std::vector<SandboxShaderCacheDir> *directories;
+  static dispatch_once_t once;
+  dispatch_once(&once,^{
++  directories=new std::vector<SandboxShaderCacheDir>();
+   if(getenv("NATIVE_METAL_NO_SHADER_CACHE"))return;
+-  const std::string shared=sharedShaderCacheDirectory();
+-  NSMutableArray<NSString *> *roots=[NSMutableArray array];
+-  // The process that fills the system cache keeps its replies there, where every process reads them.
+-  if(gSystemCacheState==2 && !gCacheRoot.empty())[roots addObject:@(gCacheRoot.c_str())];
+-  if(!shared.empty())[roots addObject:@(shared.c_str())];
+-  if(!gCacheRoot.empty())[roots addObject:@(gCacheRoot.c_str())];
+-  if(NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject)[roots addObject:caches];
+-  for(NSString *root in roots) {
+-   NSString *path=[root stringByAppendingPathComponent:@"native-metal-shaders"];
+-   if([[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil] &&
+-      access(path.fileSystemRepresentation,W_OK)==0){directory=path;break;}
+-  }
++  char user[PATH_MAX]={};
++  const size_t length=confstr(_CS_DARWIN_USER_CACHE_DIR,user,sizeof user);
++  const std::string darwinUser=(length && length<=sizeof user && user[0]=='/')?std::string(user):std::string();
++  NSString *ownerId=NSBundle.mainBundle.bundleIdentifier;
++  std::string owner=ownerId.length?std::string(ownerId.UTF8String):(getprogname()?std::string(getprogname()):std::string());
++  NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject;
++  const std::string legacy=caches.isAbsolutePath?std::string(caches.UTF8String):std::string();
++  *directories=sandboxShaderCacheDirectories(gSystemCacheState,gCacheRoot,sharedShaderCacheDirectory(),darwinUser,owner,legacy);
+  });
+- if(!directory)return nil;
+- return [directory stringByAppendingPathComponent:name];
++ return *directories;
+ }
+ static bool shaderCacheDecode(NSData *file,NSData **metallib,NSString **warnings) {
+  NBShaderCacheHeader header;
+@@ -911,11 +909,18 @@
+  *metallib=[NSData dataWithBytes:payload+header.warningBytes length:(NSUInteger)header.metallibBytes];
+  return true;
+ }
+-// The reply at `path` in this process's directory, else the one of that name the system layer holds (the render server's, read by
+-// the layer's owner and mode rules), checked the same way: a reply the layer holds is one this process does not compile.
+-static bool shaderCacheRead(NSString *path,NSString *name,NSData **metallib,NSString **warnings) {
+- NSData *file=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil]:nil;
+- if(shaderCacheDecode(file,metallib,warnings))return true;
++// Check each permitted cache directory in priority order (Apple-shaped decimal names in per-owner com.apple.metal and
++// legacy SHA256.reply in fallback directories), then the read-only system cache layer when enabled.
++static bool shaderCacheRead(NSString *name,NSData **metallib,NSString **warnings) {
++ if(!name)return false;
++ const std::string key(name.UTF8String);
++ for(const auto &dir : shaderCacheDirectories()) {
++  const std::string fileName=sandboxShaderCacheFilename(key,dir.useMetalName);
++  if(fileName.empty())continue;
++  NSString *path=@((dir.path+"/"+fileName).c_str());
++  NSData *file=[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
++  if(shaderCacheDecode(file,metallib,warnings))return true;
++ }
+  if(gSystemCacheState!=1 || getenv("NATIVE_METAL_NO_SHADER_CACHE"))return false;
+  size_t length=0;
+  uint8_t *bytes=nmb_system_cache_read([@"native-metal-shaders/" stringByAppendingString:name].UTF8String,256u<<20,&length);
+@@ -925,8 +930,10 @@
+  if(good)gCompileSystem++;
+  return good;
+ }
+-static void shaderCacheWrite(NSString *path,NSData *metallib,NSString *warnings) {
+- if(!path || !metallib.length)return;
++static void shaderCacheWrite(NSString *name,NSData *metallib,NSString *warnings) {
++ if(!name || !metallib.length)return;
++ const auto &dirs=shaderCacheDirectories();
++ if(dirs.empty())return;
+  NSData *warned=[warnings dataUsingEncoding:NSUTF8StringEncoding];
+  NBShaderCacheHeader header={kNBShaderCacheMagic,(uint32_t)warned.length,metallib.length,{}};
+  NSMutableData *file=[NSMutableData dataWithCapacity:sizeof header+warned.length+metallib.length];
+@@ -935,9 +942,15 @@
+  [file appendData:metallib];
+  uint8_t *bytes=(uint8_t *)file.mutableBytes;
+  CC_SHA256(bytes+sizeof header,(CC_LONG)(warned.length+metallib.length),((NBShaderCacheHeader *)bytes)->digest);
+- NSString *temporary=[path stringByAppendingFormat:@".%d.%u.tmp",getpid(),pthread_mach_thread_np(pthread_self())];
+- if(![file writeToFile:temporary atomically:NO] || rename(temporary.fileSystemRepresentation,path.fileSystemRepresentation))
+-  unlink(temporary.fileSystemRepresentation);
++ const std::string key(name.UTF8String);
++ for(const auto &dir : dirs) {
++  NSDictionary *attrs=dir.worldReadable?nil:@{NSFilePosixPermissions:@0700};
++  if(![[NSFileManager defaultManager] createDirectoryAtPath:@(dir.path.c_str()) withIntermediateDirectories:YES
++      attributes:attrs error:nil])continue;
++  const std::string fileName=sandboxShaderCacheFilename(key,dir.useMetalName);
++  if(fileName.empty())continue;
++  if(sandboxShaderCacheWriteAtomic(dir.path+"/"+fileName,dir.useMetalName,dir.worldReadable,file.bytes,file.length))return;
++ }
+ }
+ // For refusal texts: the compiler version directory ("32023", ...) and stitched libraries made and refused.
+ static char gCompilerLoaded[16]="untried";
+@@ -1054,9 +1067,8 @@
+   memcpy(gCompilerUuid,digest,16);
+  });
+  NSString *cachedName=shaderCacheName(gCompilerUuid,type,request);
+- NSString *cached=shaderCachePath(cachedName);
+  NSData *kept=nil;NSString *keptWarnings=nil;
+- if(shaderCacheRead(cached,cachedName,&kept,&keptWarnings)) {
++ if(shaderCacheRead(cachedName,&kept,&keptWarnings)) {
+   gCompileCached++;
+   *warnings=keptWarnings;*failure=nil;
+   return kept;
+@@ -1066,7 +1078,7 @@
+  (void)xpcCodeGen(type,request,&metallib,&warned,&message);
+  gTimeCompile.add(compileBegan);
+  *warnings=warned;*failure=message;
+- if(!message)shaderCacheWrite(cached,metallib,warned);
++ if(!message)shaderCacheWrite(cachedName,metallib,warned);
+  return message?nil:metallib;
+ }
+ // Metal source, request 13: two little-endian u64 lengths, the source NUL-padded to a multiple of 4 bytes and the arguments

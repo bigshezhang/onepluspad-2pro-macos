@@ -1169,6 +1169,22 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 # Without -Werror: the upstream PianoVideo headers and tests it includes do not build warning-free with GCC.
+
+[[test]]
+name = "metal-sandbox-shader-cache"
+paths = [
+  "userland/metal/patches/metal-sandbox-shader-cache.patch",
+  "tests/metal/test_sandbox_shader_cache.cpp",
+  "tools/build-support/metal.py",
+]
+run = '''
+git init -q "$OUT/metal"
+git -C "$OUT/metal" apply --include=SandboxShaderCache.h "$PWD/userland/metal/patches/metal-sandbox-shader-cache.patch"
+grep -q 'com.apple.metal' "$PWD/userland/metal/patches/metal-sandbox-shader-cache.patch"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_sandbox_shader_cache.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
 [[test]]
 name = "video-zerocopy"
 paths = [
