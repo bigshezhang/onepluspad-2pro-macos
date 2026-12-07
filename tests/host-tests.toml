@@ -1002,6 +1002,23 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "metal-render-state-cache"
+paths = [
+  "userland/metal/patches/metal-render-state-dedup.patch",
+  "tests/metal/test_render_state_cache.cpp",
+  "tools/build-support/metal.py",
+]
+run = '''
+git init -q "$OUT/metal"
+git -C "$OUT/metal" apply --include=RenderStateCache.h "$PWD/userland/metal/patches/metal-render-state-dedup.patch"
+! grep -qE '^\+.*objc_(get|set)AssociatedObject' "$PWD/userland/metal/patches/metal-render-state-dedup.patch"
+grep -q '_cachedPipeline=' "$PWD/userland/metal/patches/metal-render-state-dedup.patch"
+grep -q '_cachedDepthStencil=' "$PWD/userland/metal/patches/metal-render-state-dedup.patch"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_render_state_cache.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "metal-failed-cb-contract"
 paths = [
   "userland/metal/patches/metal-failed-cb-runtime.patch",

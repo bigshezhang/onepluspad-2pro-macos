@@ -70,6 +70,7 @@ def main():
                        (METAL, 'metal-compositor-worker-adapt'), (BUILDER, 'metal-runtime-worker-start'),
                        (BUILDER, 'metal-scheduled-on-submit'),
                        (BUILDER, 'metal-failed-cb-runtime'),
+                       (METAL, 'metal-render-state-dedup'),
                        (METAL, 'metal-display-hold'),
                        (METAL, 'metal-oop-compiler-xpc'),
                        (METAL, 'metal-app-compat'),

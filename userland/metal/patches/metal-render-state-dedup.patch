@@ -1,0 +1,336 @@
+SPDX-License-Identifier: MIT
+Origin: https://github.com/UniXNU/AdrenoMetal 1ec39241a3 (PR #78, OPT-FE Tier 1)
+
+Replace NBRenderEncoder's per-call objc_getAssociatedObject/objc_setAssociatedObject
+raster state tracking with native ivars inside RenderStateCache, deduplicate repeated
+pipeline, depth-stencil, viewport, scissor, raster, stencil-reference, blend-color,
+and depth-bias updates before enqueueing FFI work, and replace heap vector
+allocations in setViewports:/setScissorRects: and nmb_render_set_viewports/scissors
+with 16-entry stack buffers.
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 6e765bf..0939c83 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3918,12 +3918,16 @@ static uint64_t encodeCommandOf(id object) {
+ }
+ @end
+ 
++#include "RenderStateCache.h"
+ @interface NBRenderEncoder : NBEncoder {
+  @public
+  // The pass's target size, its current scissor (x0, y0, x1, y1; the whole target until set) and the bounding box of the scissors its
+  // draws ran under (empty until a draw), for the SA row.
+  uint32_t _targetW,_targetH,_scissor[4],_drawn[4];
+  uint32_t _tileW,_tileH;   // the pass's tile size (tileWidth, tileHeight)
++ RenderStateCache _stateCache;
++ NBRenderPipeline *_cachedPipeline;
++ NBDepthStencil *_cachedDepthStencil;
+ }
+ @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
+ @end
+@@ -3952,14 +3956,18 @@ static uint64_t encodeCommandOf(id object) {
+   if(!drawn)gBigPassesEmpty++;else if(drawn*10>=target*9)gBigPassesWhole++;
+   _targetW=0;
+  }
++ _cachedPipeline=nil;
++ _cachedDepthStencil=nil;
+  [super endEncoding];
+  if(dumpAtPassEnd() && dumpMaybe(self.commandBuffer))dumpPassSnapshot(self.commandBuffer,self.dumpEntries);
+ }
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
+  if(dumpDescribes())self.dumpPipeline=state;
+- noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
+  if(gDrawStats)[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
++ if(!_stateCache.updatePipeline((__bridge const void *)state))return;
++ _cachedPipeline=(NBRenderPipeline *)state;
++ noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
+  ENCODE([self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"]);
+ }
+ - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
+@@ -3999,6 +4007,8 @@ static uint64_t encodeCommandOf(id object) {
+  if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
+  if(dumpDescribes())self.dumpDepth=state;
+  if(gDrawStats)[self noteState:kDSDepth key:0 object:(__bridge const void *)state value:0];
++ if(!_stateCache.updateDepthStencil((__bridge const void *)state))return;
++ _cachedDepthStencil=(NBDepthStencil *)state;
+  ENCODE([self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"]);
+ }
+ - (void)setViewport:(MTLViewport)v {
+@@ -4006,41 +4016,67 @@ static uint64_t encodeCommandOf(id object) {
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
+                                                  v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
+  if(gDrawStats)[self noteState:kDSViewport key:0 object:nullptr value:hashBytes(values.data(),sizeof values)];
++ if(!_stateCache.updateViewport(values.data()))return;
+  ENCODE([self check:nmb_render_set_viewport(self.handle,values.data()) what:"setViewport"]);
+ }
+ - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)count {
+  if(!v || !count || count>16){[self.commandBuffer refuse:@"invalid viewport array"];return;}
+- std::vector<double> values;values.reserve(count*6);
+- for(NSUInteger i=0;i<count;i++)values.insert(values.end(),{v[i].originX,v[i].originY,v[i].width,v[i].height,v[i].znear,v[i].zfar});
++ if(count==1){[self setViewport:v[0]];return;}
++ _stateCache.invalidateViewport();
++ std::array<double,16*6> values{};
++ for(NSUInteger i=0;i<count;i++) {
++  double *dst=values.data()+i*6;
++  dst[0]=v[i].originX;dst[1]=v[i].originY;dst[2]=v[i].width;dst[3]=v[i].height;dst[4]=v[i].znear;dst[5]=v[i].zfar;
++ }
+  ENCODE([self check:nmb_render_set_viewports(self.handle,values.data(),count) what:"setViewports"]);
+ }
+ - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)count {
+  if(!r || !count || count>16){[self.commandBuffer refuse:@"invalid scissor array"];return;}
++ if(count==1){[self setScissorRect:r[0]];return;}
++ _stateCache.invalidateScissor();
+  [self noteScissor:r count:count];
+- std::vector<uint64_t> values;values.reserve(count*4);
+- for(NSUInteger i=0;i<count;i++)values.insert(values.end(),{r[i].x,r[i].y,r[i].width,r[i].height});
++ std::array<uint64_t,16*4> values{};
++ for(NSUInteger i=0;i<count;i++) {
++  uint64_t *dst=values.data()+i*4;
++  dst[0]=r[i].x;dst[1]=r[i].y;dst[2]=r[i].width;dst[3]=r[i].height;
++ }
+  ENCODE([self check:nmb_render_set_scissors(self.handle,values.data(),count) what:"setScissorRects"]);
+ }
+ - (void)setScissorRect:(MTLScissorRect)r {
+  const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
+- [self noteScissor:&r count:1];
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u scissor %lu,%lu %lux%lu",self.commandBuffer.dumpPasses,
+                                                  (unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height]);
+  if(gDrawStats)[self noteState:kDSViewport key:1 object:nullptr value:hashBytes(values.data(),sizeof values)];
++ if(!_stateCache.updateScissor(values.data()))return;
++ [self noteScissor:&r count:1];
+  ENCODE([self check:nmb_render_set_scissor(self.handle,values.data()) what:"setScissorRect"]);
+ }
+-// The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
+-- (void)raster {
+- NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
++// The runtime takes cull mode, winding and fill mode together; RenderStateCache starts at Metal's defaults.
++- (void)rasterCull:(uint64_t)cull winding:(uint64_t)winding fill:(uint64_t)fill {
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u cull %llu winding %llu fill %llu",self.commandBuffer.dumpPasses,
+-                                                 cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue]);
+- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"]);
++                                                 cull,winding,fill]);
++ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
++ ENCODE([self check:nmb_render_set_raster(self.handle,cull,winding,fill) what:"raster state"]);
++}
++- (void)setCullMode:(MTLCullMode)m {
++ const uint64_t v=(uint64_t)m;
++ if(!_stateCache.updateCullMode(v) && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
++ [self rasterCull:v winding:_stateCache.frontFacingWinding fill:_stateCache.triangleFillMode];
++}
++- (void)setFrontFacingWinding:(MTLWinding)w {
++ const uint64_t v=(uint64_t)w;
++ if(!_stateCache.updateWinding(v) && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
++ [self rasterCull:_stateCache.cullMode winding:v fill:_stateCache.triangleFillMode];
++}
++- (void)setTriangleFillMode:(MTLTriangleFillMode)f {
++ const uint64_t v=(uint64_t)f;
++ if(!_stateCache.updateFillMode(v) && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
++ [self rasterCull:_stateCache.cullMode winding:_stateCache.frontFacingWinding fill:v];
+ }
+-- (void)setCullMode:(MTLCullMode)m {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
+-- (void)setFrontFacingWinding:(MTLWinding)w {objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
+-- (void)setTriangleFillMode:(MTLTriangleFillMode)f {objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
+ - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
+- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
++ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
++ if(!_stateCache.updateDepthBias(bias,slope,clamp))return;
++ ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
+ }
+ - (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
+ - (void)setDepthClipMode:(MTLDepthClipMode)mode {
+@@ -4086,12 +4122,21 @@ static uint64_t encodeCommandOf(id object) {
+  const uint64_t words[6]={region.origin.x,region.origin.y,region.origin.z,region.size.width,region.size.height,region.size.depth};gTileDispatches++;
+  ENCODE([self check:nmb_render_dispatch_threads_per_tile_in_region(self.handle,threads,words) what:"dispatchThreadsPerTile"]);
+ }
+-- (void)setStencilReferenceValue:(uint32_t)v {if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"]);}
++- (void)setStencilReferenceValue:(uint32_t)v {
++ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
++ if(!_stateCache.updateStencilReference(v,v))return;
++ ENCODE([self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"]);
++}
+ - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
+- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"]);
++ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
++ if(!_stateCache.updateStencilReference(f,b))return;
++ ENCODE([self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"]);
+ }
+ - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+- const std::array<float,4> c={r,g,b,a};if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_blend_color(self.handle,c.data()) what:"setBlendColor"]);
++ const std::array<float,4> c={r,g,b,a};
++ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
++ if(!_stateCache.updateBlendColor(c.data()))return;
++ ENCODE([self check:nmb_render_set_blend_color(self.handle,c.data()) what:"setBlendColor"]);
+ }
+ // NATIVE_METAL_SKIP_DRAWS=PASS:FIRST:LAST: every command buffer's render pass PASS (counted from 1) leaves out its draws FIRST..LAST
+ // (counted from 1), to find which draws make what a frame shows.
+diff --git a/RenderStateCache.h b/RenderStateCache.h
+new file mode 100644
+index 0000000..68e8465
+--- /dev/null
++++ b/RenderStateCache.h
+@@ -0,0 +1,131 @@
++// SPDX-License-Identifier: MIT
++// Origin: UniXNU/AdrenoMetal 1ec39241a3 (PR #78, OPT-FE Tier 1)
++// Pure-C++ per-encoder render state deduplication cache for NBRenderEncoder.
++#pragma once
++
++#include <stdint.h>
++#include <string.h>
++
++struct RenderStateCache {
++    // Metal defaults for a fresh MTLRenderCommandEncoder:
++    // MTLCullModeNone (0), MTLWindingClockwise (0), MTLTriangleFillModeFill (0).
++    uint64_t cullMode = 0;
++    uint64_t frontFacingWinding = 0;
++    uint64_t triangleFillMode = 0;
++    uint64_t lastViewport[6] = {};
++    uint64_t lastScissor[4] = {};
++    uint32_t lastBlendColor[4] = {};
++    uint32_t lastDepthBias[3] = {};
++    uint32_t lastStencilFront = 0;
++    uint32_t lastStencilBack = 0;
++    const void *lastPipeline = nullptr;
++    const void *lastDepthStencil = nullptr;
++    bool hasViewport = false;
++    bool hasScissor = false;
++    bool hasPipeline = false;
++    bool hasDepthStencil = false;
++    bool hasStencilRef = false;
++    bool hasBlendColor = false;
++    bool hasDepthBias = false;
++
++    bool updatePipeline(const void *ptr) {
++        if (hasPipeline && lastPipeline == ptr)
++            return false;
++        hasPipeline = true;
++        lastPipeline = ptr;
++        return true;
++    }
++
++    bool updateDepthStencil(const void *ptr) {
++        if (hasDepthStencil && lastDepthStencil == ptr)
++            return false;
++        hasDepthStencil = true;
++        lastDepthStencil = ptr;
++        return true;
++    }
++
++    // Compare IEEE-754 double bit patterns so -0.0/+0.0 and NaN payloads never alias.
++    bool updateViewport(const double values[6]) {
++        uint64_t bits[6];
++        memcpy(bits, values, sizeof(bits));
++        if (hasViewport && memcmp(lastViewport, bits, sizeof(bits)) == 0)
++            return false;
++        memcpy(lastViewport, bits, sizeof(bits));
++        hasViewport = true;
++        return true;
++    }
++
++    void invalidateViewport() {
++        hasViewport = false;
++    }
++
++    bool updateScissor(const uint64_t values[4]) {
++        if (hasScissor && memcmp(lastScissor, values, sizeof(lastScissor)) == 0)
++            return false;
++        memcpy(lastScissor, values, sizeof(lastScissor));
++        hasScissor = true;
++        return true;
++    }
++
++    void invalidateScissor() {
++        hasScissor = false;
++    }
++
++    // Out-of-range enum values always forward to the runtime without updating the valid cache.
++    bool updateCullMode(uint64_t mode) {
++        if (mode > 2u)
++            return true;
++        if (cullMode == mode)
++            return false;
++        cullMode = mode;
++        return true;
++    }
++
++    bool updateWinding(uint64_t winding) {
++        if (winding > 1u)
++            return true;
++        if (frontFacingWinding == winding)
++            return false;
++        frontFacingWinding = winding;
++        return true;
++    }
++
++    bool updateFillMode(uint64_t fillMode) {
++        if (fillMode > 1u)
++            return true;
++        if (triangleFillMode == fillMode)
++            return false;
++        triangleFillMode = fillMode;
++        return true;
++    }
++
++    bool updateStencilReference(uint32_t front, uint32_t back) {
++        if (hasStencilRef && lastStencilFront == front && lastStencilBack == back)
++            return false;
++        lastStencilFront = front;
++        lastStencilBack = back;
++        hasStencilRef = true;
++        return true;
++    }
++
++    bool updateBlendColor(const float rgba[4]) {
++        uint32_t bits[4];
++        memcpy(bits, rgba, sizeof(bits));
++        if (hasBlendColor && memcmp(lastBlendColor, bits, sizeof(bits)) == 0)
++            return false;
++        memcpy(lastBlendColor, bits, sizeof(bits));
++        hasBlendColor = true;
++        return true;
++    }
++
++    bool updateDepthBias(float bias, float slopeScale, float clamp) {
++        const float vals[3] = {bias, slopeScale, clamp};
++        uint32_t bits[3];
++        memcpy(bits, vals, sizeof(bits));
++        if (hasDepthBias && memcmp(lastDepthBias, bits, sizeof(bits)) == 0)
++            return false;
++        memcpy(lastDepthBias, bits, sizeof(bits));
++        hasDepthBias = true;
++        return true;
++    }
++};
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 0077a25..fcdfff2 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -4911,8 +4911,11 @@ pub extern "C" fn nmb_render_set_viewports(encoder: *mut NmbEncoder, values: *co
+     guard(false, || {
+         if count == 0 || count > 16 || values.is_null() { return Err("invalid viewport array".into()); }
+         let v = unsafe { std::slice::from_raw_parts(values, count * 6) };
+-        let viewports: Vec<_> = v.chunks_exact(6).map(|v| Viewport { origin_x:v[0], origin_y:v[1], width:v[2], height:v[3], znear:v[4], zfar:v[5] }).collect();
+-        render(encoder)?.set_viewports(&viewports).map_err(e("viewports"))?;
++        let mut viewports = [Viewport::new(0.0, 0.0, 0.0, 0.0, 0.0, 1.0); 16];
++        for (dst, chunk) in viewports[..count].iter_mut().zip(v.chunks_exact(6)) {
++            *dst = Viewport::new(chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5]);
++        }
++        render(encoder)?.set_viewports(&viewports[..count]).map_err(e("viewports"))?;
+         Ok(true)
+     })
+ }
+@@ -4921,8 +4924,11 @@ pub extern "C" fn nmb_render_set_scissors(encoder: *mut NmbEncoder, values: *con
+     guard(false, || {
+         if count == 0 || count > 16 || values.is_null() { return Err("invalid scissor array".into()); }
+         let v = unsafe { std::slice::from_raw_parts(values, count * 4) };
+-        let rects: Vec<_> = v.chunks_exact(4).map(|v| ScissorRect::new(v[0],v[1],v[2],v[3])).collect();
+-        render(encoder)?.set_scissor_rects(&rects).map_err(e("scissor rectangles"))?;
++        let mut rects = [ScissorRect::new(0, 0, 0, 0); 16];
++        for (dst, chunk) in rects[..count].iter_mut().zip(v.chunks_exact(4)) {
++            *dst = ScissorRect::new(chunk[0], chunk[1], chunk[2], chunk[3]);
++        }
++        render(encoder)?.set_scissor_rects(&rects[..count]).map_err(e("scissor rectangles"))?;
+         Ok(true)
+     })
+ }
