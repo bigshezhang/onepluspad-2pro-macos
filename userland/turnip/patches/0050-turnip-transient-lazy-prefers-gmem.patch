@@ -1,0 +1,37 @@
+SPDX-License-Identifier: MIT
+Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+
+Patch 0016 forced GMEM for unstored MSAA attachments, leaving single-sample
+lazily allocated transient attachments (Metal MTLStorageModeMemoryless) on
+SYSMEM when autotune chooses SYSMEM (e.g. small passes or first-frame warmup).
+In SYSMEM, tu_allocate_transient_attachments unconditionally calls
+tu_allocate_lazy_memory(), materializing non-cacheable wired BOs and DDR
+traffic; GMEM keeps them in tile memory when neither loaded nor stored and not
+used for LRZ. Prefer GMEM for such passes in tu_autotune.
+
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1871,6 +1871,23 @@
+       const struct tu_render_pass_attachment *att = &pass->attachments[i];
+       if (att->samples > 1 && !att->store && !att->store_stencil)
+          return render_mode::GMEM;
++      /* A lazily allocated transient attachment (Metal's MTLStorageModeMemoryless, including
++       * single-sample targets) stays purely in GMEM when neither loaded nor stored and not used
++       * for LRZ (matching tu_allocate_transient_attachments), whereas SYSMEM permanently
++       * materializes a non-cacheable wired BO via tu_allocate_lazy_memory() and streams its
++       * pixels to DDR. */
++      const struct tu_image_view *iview =
++         (cmd_state->attachments && framebuffer && i < framebuffer->attachment_count)
++            ? cmd_state->attachments[i]
++            : NULL;
++      if (iview && !(iview->image->vk.create_flags &
++                     VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++          iview->image->mem && !iview->image->mem->bo &&
++          !att->load && !att->load_stencil &&
++          !att->store && !att->store_stencil &&
++          iview != cmd_state->lrz.image_view)
++         return forced("Lazily allocated transient attachment avoids backing memory in GMEM",
++                       render_mode::GMEM);
+    }
+ 
+    /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
