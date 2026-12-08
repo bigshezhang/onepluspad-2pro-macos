@@ -34,7 +34,8 @@ for p in \
   flip-no-black-flash.patch \
   display-hold.patch \
   dpu/sleep-scanout-status.patch \
-  dpu-sleep-scanout.patch
+  dpu-sleep-scanout.patch \
+  swap-layer-telemetry.patch
 do
   if [ -f "drivers/soc/display/$p" ]; then
     patch -s --batch --forward --fuzz=0 -p1 -d "$OUT/src" -i "$PWD/drivers/soc/display/$p"
@@ -152,6 +153,10 @@ fi
 $CXX_BIN -std=c++20 -O1 -pthread $FLAGS -Idrivers/soc/display \
   drivers/soc/display/tests/swap-timeline.cpp -o "$OUT/swap-timeline"
 "$OUT/swap-timeline"
+
+$CXX_BIN -std=c++20 -O1 -pthread $FLAGS -Idrivers/soc/display -I"$OUT/src/package/NativeGopDisplay" \
+  drivers/soc/display/tests/swap-layer-telemetry.cpp -o "$OUT/swap-layer-telemetry"
+"$OUT/swap-layer-telemetry"
 
 $CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/gpu -I"$OUT/src/package/NativeGopDisplay" \
   drivers/soc/display/tests/display-hold.cpp -o "$OUT/display-hold"

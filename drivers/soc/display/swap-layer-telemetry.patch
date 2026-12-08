@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/package/NativeGopDisplay/NativeGopDisplay.cpp
++++ b/package/NativeGopDisplay/NativeGopDisplay.cpp
+@@ -54,6 +54,7 @@
+ #include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
+ #include "GopScale.h"
+ #include "GopDensity.h"
++#include "Sm8750SwapLayerTelemetry.h"
+ #include "GopFence.h"
+ #include "GopPanelPower.h"
+ #include "../PianoBacklight/PianoBacklightClient.h"
+@@ -321,6 +322,7 @@
+     IOService *probe(IOService *, SInt32 *) override;
+     bool start(IOService *) override;
+     void stop(IOService *) override;
++    bool serializeProperties(OSSerialize *) const override;
+     bool start_hardware() override;
+     IOReturn stop_hardware_gated() override;
+     IOReturn swap_begin_gated() override;
+@@ -402,7 +404,8 @@
+     void queueRefresh(const Job &);
+     static void retainJob(const Job &);
+     static void releaseJob(const Job &);
+-    void noteLayers(const gopcompose::SwapLayers &, uint32_t swapID);
++    void noteLayers(const gopcompose::SwapLayers &, uint32_t swapID, uint64_t baseStride);
++    swaplayer::Telemetry fSwapLayers;
+     static void jobDoneAction(OSObject *, IOInterruptEventSource *, int);
+     bool createDisplayAttributes();
+     void drawBars();
+@@ -728,7 +731,28 @@
+     static void plugFired(OSObject *, IOTimerEventSource *);
+ };
+ 
++static_assert(sizeof(NativeGopDisplay) <= 16384, "NativeGopDisplay instance size limit"); // KALLOC_SAFE_ALLOC_SIZE (kern/kalloc.h).
+ OSDefineMetaClassAndStructors(NativeGopDisplay, IOMobileFramebufferLegacy)
++
++bool NativeGopDisplay::serializeProperties(OSSerialize *serializer) const
++{
++    if (!kauth_cred_issuser(kauth_cred_get()))
++        return IOMobileFramebufferLegacy::serializeProperties(serializer);
++    OSCollection *copy = nullptr; // Deep copy under the registry lock, as in IORegistryEntry.
++    auto *self = const_cast<NativeGopDisplay *>(this);
++    self->runPropertyAction([](OSObject *owner, void *out, void *, void *, void *) -> IOReturn {
++        *static_cast<OSCollection **>(out) = static_cast<NativeGopDisplay *>(owner)->getPropertyTable()->copyCollection();
++        return kIOReturnSuccess;
++    }, self, &copy);
++    OSSharedPtr<OSDictionary> properties{static_cast<OSDictionary *>(copy), OSNoRetain};
++    if (!properties) return false;
++    swaplayer::Summary snapshot;
++    char text[swaplayer::kTextBytes];
++    const bool ready = fSwapLayers.read(snapshot) && swaplayer::format(snapshot, text, sizeof(text));
++    OSSharedPtr<OSString> value{OSString::withCString(ready ? text : "busy"), OSNoRetain};
++    if (value) properties->setObject("swap-layer-summary", value.get());
++    return properties->serialize(serializer);
++}
+ 
+ // machdep.native_gop_flip_lossless: the '&BGA' plane-0 flip switch at run time (seeded from native-gop-display-flip-lossless,
+ // registered once, in flip mode only; by hand: sudo sysctl machdep.native_gop_flip_lossless=0|1). Filled in at run time like
+@@ -2119,6 +2143,7 @@
+ // submit -> programmed is how long the swap waited for its renderer.
+ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, unsigned int *out)
+ {
++    fSwapLayers.submit();
+     uint32_t recSwapID = 0;
+     if (rec) {
+         memcpy(&recSwapID, reinterpret_cast<const uint8_t *>(rec) + kRecSwapID, sizeof(recSwapID));
+@@ -2142,6 +2167,7 @@
+     if (rec && fBacklightCallout)
+         swapBrightness(reinterpret_cast<const uint8_t *>(rec));
+     const IOReturn ret = IOMobileFramebufferLegacy::swap_submit(rec, client, out);
++    if (ret == kIOReturnSuccess) fSwapLayers.accept();
+     if (waitLock) {
+         const bool queuesBusy = anySwapQueueActive();
+         IOLockLock(waitLock);
+@@ -2424,6 +2450,8 @@
+         memcpy(dst, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerDestRect, sizeof(dst));
+         layers.geometry = {{src[0], src[1], src[2], src[3]}, {dst[0], dst[1], dst[2], dst[3]}};
+     }
++    const auto *base = static_cast<const IOSurface *>(layers.surface[0]);
++    const uint64_t baseStride = base ? ioSurfaceBytesPerRow(base) : 0;
+     fSequence.next(swapID);
+     if ((layers.mask & 1) && layers.surface[0]) {   // a new frame: what of it changed, if the swap says (unaligned words)
+         uint32_t dirty[4];
+@@ -2438,7 +2466,7 @@
+         // Another size, format or row length than the frame before (a display mode change): its region is about another picture.
+         IOSurface *frame = static_cast<IOSurface *>(const_cast<void *>(layers.surface[0]));
+         const uint64_t shape = (ioSurfaceWidth(frame) & 0xffff) << 48 | (ioSurfaceHeight(frame) & 0xffff) << 32 |
+-                               uint64_t(ioSurfacePixelFormat(frame) ^ uint32_t(ioSurfaceBytesPerRow(frame)));
++                               uint64_t(ioSurfacePixelFormat(frame) ^ uint32_t(baseStride));
+         if (shape != fLastShape && fFrames && layers.dirty.known) {
+             layers.dirty.known = false;
+             if (++fShapeChanges <= 4)
+@@ -2468,7 +2496,7 @@
+         if (fDamageMode && fFrames == 99 && !fDirtyFramesAll)
+             GOPLOG("damage: none of WindowServer's first 100 frames named a dirty region: every frame is composed whole\n");
+     }
+-    noteLayers(layers, swapID);
++    noteLayers(layers, swapID, baseStride);
+     if (!fCursorMode) {   // native-gop-display-cursor=0: layer 1 is neither drawn nor held
+         layers.mask &= ~2u;
+         layers.surface[1] = nullptr;
+@@ -2707,8 +2735,9 @@
+ }
+ 
+ // Each new combination of layers and each new kind of layer (its index, size and format, or off), once a boot (the first kLayerKinds).
+-void NativeGopDisplay::noteLayers(const gopcompose::SwapLayers &swap, uint32_t swapID)
+-{
++void NativeGopDisplay::noteLayers(const gopcompose::SwapLayers &swap, uint32_t swapID, uint64_t baseStride)
++{
++    swaplayer::Layer samples[kSwapLayerCount]{};
+     if (!(fMasksSeen >> swap.mask & 1)) {
+         fMasksSeen |= 1u << swap.mask;
+         GOPLOG("swap layers %#x first seen (swap %u)\n", swap.mask, swapID);
+@@ -2717,12 +2746,19 @@
+         if (!(swap.mask >> layer & 1))
+             continue;
+         IOSurface *surface = static_cast<IOSurface *>(const_cast<void *>(swap.surface[layer]));
+-        LayerKind kind = {layer, 0, 0, 0, !surface};
++        auto &m = samples[layer];
+         if (surface) {
+-            kind.width = static_cast<uint32_t>(ioSurfaceWidth(surface));
+-            kind.height = static_cast<uint32_t>(ioSurfaceHeight(surface));
+-            kind.format = ioSurfacePixelFormat(surface);
+-        }
++            m.width = ioSurfaceWidth(surface);
++            m.height = ioSurfaceHeight(surface);
++            m.fourcc = ioSurfacePixelFormat(surface);
++            m.planes = ioSurfacePlaneCount(surface);
++            m.stride[0] = m.planes ? ioSurfacePlaneBytesPerRow(surface, 0) : (layer ? ioSurfaceBytesPerRow(surface) : baseStride);
++            m.stride[1] = m.planes > 1 ? ioSurfacePlaneBytesPerRow(surface, 1) : 0;
++            m.offset[0] = m.planes ? ioSurfacePlaneOffset(surface, 0) : ioSurfaceBaseOffset(surface);
++            m.offset[1] = m.planes > 1 ? ioSurfacePlaneOffset(surface, 1) : 0;
++            m.seen = uint64_t(swapID) + 1;
++        }
++        LayerKind kind = {layer, uint32_t(m.width), uint32_t(m.height), m.fourcc, !surface};
+         bool seen = false;
+         for (unsigned i = 0; i < fKindCount && i < kLayerKinds && !seen; i++)
+             seen = fKinds[i].layer == kind.layer && fKinds[i].off == kind.off && fKinds[i].width == kind.width &&
+@@ -2751,6 +2787,7 @@
+             GOPLOG("layer %u: %ux%u '%s' (swap %u): not composed (no position is known for layers 2 and 3)\n", layer, kind.width,
+                    kind.height, code, swapID);
+     }
++    fSwapLayers.select(swapID, mach_absolute_time(), swap.mask, samples, swap.geometry);
+ }
+ 
+ // Layer 1's geometry for a job (the copy thread): its glyph rectangle (IOSurface's origin and extents; the whole surface with

@@ -43,6 +43,7 @@ DRIVER_SPECS = {
             'hidpi-board-limits.patch', 'hidpi-cpu-fallback.patch', 'hidpi-gop-shot.patch',
             'frame-trace.patch', 'flip-no-black-flash.patch', 'display-hold.patch',
             'dpu/sleep-scanout-status.patch', 'dpu-sleep-scanout.patch',
+            'swap-layer-telemetry.patch',
         ),
     },
     'usb': {
@@ -309,7 +310,7 @@ def backlight():
         compile_driver('PianoDpu', [dpu / n for n in ('PianoDpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
                        [INCLUDE, adapter], ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'PianoDpu.json')
         compile_driver('NativeGopDisplay', [stage / 'package/NativeGopDisplay/NativeGopDisplay.cpp'],
-                       [INCLUDE, DRIVERS / 'soc/display'], ['NATIVE_GOP_IOMFB_ABI=2'])
+                       [INCLUDE, DRIVERS / 'soc/display', stage / 'package/NativeGopDisplay'], ['NATIVE_GOP_IOMFB_ABI=2'])
 
 
 def storage_driver(persistent=False):
