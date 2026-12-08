@@ -3477,7 +3477,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
  //   piano-dpu-refresh-db=0|1|2           the DSI timing shadow: 1 SunUEFI's place (default), 2 downstream's, 0 none (TOTAL directly)
  //   piano-dpu-refresh-test=N             first N round trips 120 -> 60 -> 120, one second at each rate (stops at an anomaly)
  //   piano-dpu-refresh-idle=MS, -burst=N, -window=MS, -dwell=MS   the policy (1000, 2, 250, 200)
-@@ -15,35 +16,47 @@
+@@ -15,35 +16,48 @@
  //   piano-dpu-pcc-encode=0               a diagonal as macOS sends it (default: from linear light to the encoded values)
  //   piano-dpu-pcc-negative=1             negative coefficients as two's complement S3.15 (default: clamped to 0)
  //   piano-dpu-pcc-test=R,G,B             a diagonal in thousandths written as the PCC's values after the start (e.g. 1000,1000,500)
@@ -3522,6 +3522,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
  #include <stdarg.h>
  #include <string.h>
 -#include "DpuRefresh.h"
++#include "Sm8750DpuPerfPlan.h"
 +#include "DpuSliceArgs.h"
  #include "DpuPcc.h"
 +#include "DpuNightShift.h"
@@ -3531,7 +3532,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
  
  using namespace pianodpu;
  using namespace pianodpu::slices;
-@@ -60,76 +73,29 @@
+@@ -60,76 +74,29 @@
  
  namespace {
  
@@ -3624,7 +3625,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
  }
  
  void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-@@ -189,9 +155,11 @@
+@@ -189,9 +156,11 @@
  }
  
  struct KernelIo {
@@ -3637,7 +3638,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
      if (!va) {
        ++gMapFailures;
        return 0xffffffffu;
-@@ -199,9 +167,9 @@
+@@ -199,9 +168,9 @@
      ++gLoads;
      return rd32(va + uintptr_t(pa & 0xfff));
    }
@@ -3649,7 +3650,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
        if (++gRefused <= 8) note("REFUSED store %#llx = %08x (not a register of the slices)", (unsigned long long)pa, v);
        return false;
      }
-@@ -214,8 +182,33 @@
+@@ -214,8 +183,33 @@
      wr32(va + uintptr_t(pa & 0xfff), v);
      return true;
    }
@@ -3683,7 +3684,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
    uint64_t nowUs() { return ::nowUs(); }
    uintptr_t irqOff() { return uintptr_t(ml_set_interrupts_enabled(FALSE)); }
    void irqRestore(uintptr_t s) { ml_set_interrupts_enabled(boolean_t(s)); }
-@@ -243,6 +236,9 @@
+@@ -243,6 +237,9 @@
    refresh::Policy policy;
    pcc::State color;
    bool colorDirty = false;
@@ -3693,7 +3694,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
    uint32_t matrixCalls = 0, matrixRefused = 0, gammaCalls = 0, gammaFits = 0, swapCalls = 0, panelCalls = 0;
    uint64_t lastRaw[9] = {};
    uint32_t lastFunction = 0, lastArg = 0;
-@@ -252,17 +248,35 @@
+@@ -252,17 +249,35 @@
    uint32_t gammaWorstMilli = 0, gammaWords = 0;
    bool gammaLog = false;
    int panelWant = -1;   // -1 nothing new, 0 off, 1 on
@@ -3730,7 +3731,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
  
  void milliHz(uint64_t mhz, unsigned *whole, unsigned *frac)
  {
-@@ -274,7 +288,7 @@
+@@ -274,7 +289,7 @@
  {
    if (!gService) return;
    gService->setProperty("piano-dpu-refresh-hz", gHz, 32);
@@ -3739,7 +3740,30 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
    if (gA.pcc && gPccLastValid) {
      char s[96];
      snprintf(s, sizeof s, "%d %d %d", pcc::milli(gPccLast.m[0][0]), pcc::milli(gPccLast.m[1][1]), pcc::milli(gPccLast.m[2][2]));
-@@ -283,6 +297,8 @@
+@@ -283,6 +298,31 @@
++  // Four VIG/LM pairs fetch the native BGRA screen (docs/hidpi.en.md).
++  // This is a baseline for the sampled mode, independent of the flip surface.
++  constexpr unsigned mixerCount = 4;
++  constexpr unsigned mixerWidth = kPanelWidth / mixerCount;
++  char estimate[128] = "unavailable for sampled mode";
++  if (gPath.ok && gPath.lms == (1u << mixerCount) - 1) {
++    const unsigned vtotal = gPath.link[0].vtotal;
++    for (const Mode &mode : kModes) {
++      if (modeVtotal(mode) != vtotal || gPath.link[0].dsiVtotal() != vtotal ||
++          gPath.link[1].dsiVtotal() != vtotal)
++        continue;
++      perf::Pipe pipes[mixerCount];
++      for (auto &pipe : pipes)
++        pipe = {perf::Format::Bgra8, mixerWidth, kPanelHeight, mixerWidth, kPanelHeight};
++      const auto plan = perf::plan({mode.hz, vtotal, kPanelHeight, mode.vfp, mixerWidth}, pipes);
++      if (plan.reject == perf::Reject::None)
++        snprintf(estimate, sizeof estimate, "native BGRA8 estimate, %u Hz profile: ab=%llu ib=%llu max-pipe=%llu kB/s, per-lm-clk=%llu.%03lluMHz",
++                 mode.hz, (unsigned long long)plan.ab_kbps, (unsigned long long)plan.dram_ib_kbps, (unsigned long long)plan.max_pipe_bw_kbps,
++                 (unsigned long long)(plan.per_lm_clk_khz / 1000), (unsigned long long)(plan.per_lm_clk_khz % 1000));
++      break;
++    }
++  }
++  gService->setProperty("piano-dpu-perf-plan", estimate);
  }
  
  // ------------------------------------------------------------------------------------------------------------- B1c
@@ -3748,7 +3772,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
  bool reread(const char *after)
  {
    const LivePath p = readPath(gIo, gA.ahbVote == 1);
-@@ -291,7 +307,9 @@
+@@ -291,7 +331,9 @@
      return false;
    }
    gPath = p;
@@ -3759,7 +3783,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
    return true;
  }
  
-@@ -326,7 +344,7 @@
+@@ -326,7 +368,7 @@
        note("refresh: off for this boot");
      }
    }
@@ -3768,7 +3792,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
    publish();
    return s.ok;
  }
-@@ -441,8 +459,7 @@
+@@ -441,8 +483,7 @@
      enabled[d] = gIo.rd(pccReg(d, 0)) & 1u;
      for (unsigned o = 0; o < 3; ++o)
        for (unsigned i = 0; i < 3; ++i) {
@@ -3778,7 +3802,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
          found[d].m[o][i] = enabled[d] ? v * 2 : (o == i ? pcc::kOne : 0);
        }
      if (first < 0) first = int(d);
-@@ -476,7 +493,7 @@
+@@ -476,7 +517,7 @@
  
  void pccUpdate(bool force, const char *why)
  {
@@ -3787,7 +3811,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
    bool approximate = false;
    const pcc::Matrix m = pccWanted(&approximate);
    if (!force && gPccLastValid && pcc::same(m, gPccLast)) return;
-@@ -485,6 +502,102 @@
+@@ -485,6 +526,102 @@
    pccApply(m, why);
  }
  
@@ -3890,7 +3914,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
  // ------------------------------------------------------------------------------------------------------------- B1e
  void logPanel(const char *what, const panel::Result &r)
  {
-@@ -492,49 +605,159 @@
+@@ -492,49 +629,159 @@
         "%llu/%llu ms",
         what, r.ok ? "ok" : r.why, r.step, r.restored ? ", the panel brought back" : "", r.dcs[0].command, r.dcs[0].ok ? "sent" : "not sent",
         r.dcs[0].doneUs, r.dcs[0].waitedBlanking ? " (front porch)" : "", r.dcs[1].command, r.dcs[1].ok ? "sent" : "not sent", r.dcs[1].doneUs,
@@ -4063,7 +4087,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
    for (unsigned l = 0; l < 2; ++l) {
      const uint32_t trig = gIo.rd(dsiReg(l, kDsiTrigCtrl));
      note("panel: dsi%u command path: ctrl %08x status %08x fifo %08x cmd-dma %08x dma1 %08x length %08x trig %08x (dma trigger %u%s, %s) "
-@@ -546,10 +769,19 @@
+@@ -546,10 +793,19 @@
    }
    note("panel: piano-dpu-panel=1: sleep with the display (%s DCS, %s); nothing of the panel's reset or supplies is touched",
         gPanelOptions.lowPower ? "low-power" : "high-speed", gPanelOptions.engines ? "then the timing engines stopped" : "the engines keep running");
@@ -4085,7 +4109,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
      IOSleep(5000);
      note("panel: test cycle %u of %u done", k + 1, gA.panelTest);
    }
-@@ -559,12 +791,14 @@
+@@ -559,12 +815,14 @@
  void serve()
  {
    uint64_t nextAlive = nowMs() + 600000;
@@ -4102,7 +4126,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
        const uint64_t now = nowMs();
        if (due > now) {
          uint64_t deadline = 0;
-@@ -575,6 +809,10 @@
+@@ -575,6 +833,10 @@
      gS.wake = false;
      const int want = gS.panelWant;
      gS.panelWant = -1;
@@ -4113,7 +4137,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
      const bool colorDirty = gS.colorDirty, matrixLog = gS.matrixLog;
      uint64_t raw[9];
      memcpy(raw, gS.lastRaw, sizeof raw);
-@@ -596,10 +834,54 @@
+@@ -596,10 +858,54 @@
             (unsigned long long)raw[7], (unsigned long long)raw[8], matrixOk ? "taken" : matrixWhy);
      if (gammaLog && gammaCalls <= 30)
        note("pcc: gamma call %u: %u words: %s (worst deviation from scaled ramps %u/1000)", gammaCalls, gammaWords, gammaWhy, gammaWorst);
@@ -4171,7 +4195,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
        const bool ok = doSwitch(d.hz, d.hz == 60 ? "idle" : "swaps");
        IOLockLock(gLock);
        if (ok) gS.policy.applied(gHz, nowMs());
-@@ -610,10 +892,11 @@
+@@ -610,10 +916,11 @@
        IOLockLock(gLock);
        const uint64_t swaps = gS.policy.swaps();
        const uint32_t mc = gS.matrixCalls, gc = gS.gammaCalls, pc = gS.panelCalls;
@@ -4184,7 +4208,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
             gAsleep ? "asleep" : "awake", gSleeps, pc, (unsigned long long)gLoads, (unsigned long long)gStores, gRefused, gMapFailures);
      }
    }
-@@ -624,8 +907,9 @@
+@@ -624,8 +931,9 @@
    thread_set_thread_name(current_thread(), "piano-dpu-slices");
    piano_dpu_slices_stage = 1;
    // The survey first (<= 120 s): its stages 1..5; B1b (piano-dpu=2) goes on with 6..8 (negative when a flip step failed: not ours).
@@ -4196,7 +4220,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
      piano_dpu_slices_stage = -1;
      note("slices: off: the survey failed at stage %d", -piano_dpu_stage);
      return;
-@@ -647,14 +931,34 @@
+@@ -647,14 +955,34 @@
      return;
    }
    gPath = p;
@@ -4235,7 +4259,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
    }
    if (gA.refresh) {
      piano_dpu_slices_stage = 4;
-@@ -662,24 +966,35 @@
+@@ -662,24 +990,35 @@
    } else {
      gRefreshBroken = true;
    }
@@ -4276,7 +4300,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
  }
  
  void dpuSlicesStart(IOService *dpu)
-@@ -689,6 +1004,7 @@
+@@ -689,6 +1028,7 @@
         gA.refresh == kRefreshAuto ? "auto" : gA.refresh == kRefreshPlan ? "plan" : gA.refresh == 60 ? "60" : gA.refresh == 120 ? "120" : "0", gA.pcc,
         gA.panel, gA.level ? "" : ": piano-dpu=0, not started");
    if (!gA.level) return;
@@ -4284,7 +4308,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
    gLock = IOLockAlloc();
    thread_t t = nullptr;
    if (!gLock || kernel_thread_start(worker, nullptr, &t) != KERN_SUCCESS) {
-@@ -697,14 +1013,76 @@
+@@ -697,14 +1037,76 @@
      return;
    }
    thread_deallocate(t);
@@ -4365,7 +4389,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f
      IOLockLock(gLock);
      ++gS.swapCalls;
      const bool wake = gS.policy.swap(nowMs());
-@@ -761,14 +1139,39 @@
+@@ -761,14 +1163,39 @@
      *result = f.ok ? kIOReturnSuccess : kIOReturnUnsupported;
      return true;
    }
