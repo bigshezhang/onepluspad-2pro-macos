@@ -1306,3 +1306,83 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_orderly_reboot.c -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "turnip-tile-cull-render-area"
+paths = ["userland/turnip/patches/", "tests/turnip/test_tile_cull_render_area.cpp"]
+needs = ["MESA_SOURCE"]
+run = '''
+export LC_ALL=C
+mkdir "$OUT/mesa"
+git -C "$MESA_SOURCE" archive 6faf5977d56fb4d7b859a6047590e30b2573f811 | tar -x -C "$OUT/mesa"
+for p in userland/turnip/patches/{0001..0050}-*.patch; do
+  patch --batch --forward --fuzz=0 -p1 -d "$OUT/mesa" -i "$PWD/$p" > "$OUT/patch.log" ||
+    { cat "$OUT/patch.log"; exit 1; }
+  if grep -E 'succeeded .*\((offset|fuzz)' "$OUT/patch.log"; then
+    echo "Non-exact hunks in $p"
+    exit 1
+  fi
+done
+echo "Mesa 0001..0050: zero fuzz and zero offsets"
+
+python3 - "$OUT/mesa/src/freedreno/vulkan" > "$OUT/tile_cull.inc" <<'PY'
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+cmd = (root / "tu_cmd_buffer.cc").read_text()
+query = (root / "tu_query_pool.cc").read_text()
+
+def between(text, first, after):
+    start = text.index(first)
+    return text[start:text.index(after, start)]
+
+print(between((root / "tu_cmd_buffer.h").read_text(),
+              "static inline uint32_t\ntu_fdm_num_layers(", "\n#endif"))
+print(between((root / "tu_tile_config.cc").read_text(),
+              "static bool\nrects_intersect(", "\nstatic bool\ntry_merge_tiles("))
+print(between(cmd, "template <chip CHIP>\nstatic bool\ntu_can_cull_render_area_tiles(",
+              "\ntemplate <chip CHIP>\nstatic void\ntu_cmd_render_tiles("))
+# Keep the production cull decision and traversal through the tile replay call.
+render = between(cmd, "tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,",
+                 "\nstatic void\ntu_cmd_render_sysmem(")
+print("""
+template <chip CHIP>
+static void replay_tiles(tu_cmd_buffer *cmd, const tu_vsc_config *vsc)
+{
+   const bool has_fdm = false;
+   tu_tile_config *tiles = nullptr;
+   const VkOffset2D *fdm_offsets = nullptr;
+   const auto rp_ctx = nullptr;
+""")
+print(between(render, "   const bool cull_disjoint_tiles =", "\n\n"))
+print(between(render, "   for (uint32_t py = 0;", "   tu6_tile_render_end<CHIP>("))
+print("}")
+
+# Exercise the scope bookkeeping used by query commands and secondary/chain merges.
+def wrap(name, args, source, first, after):
+    print(f"static void {name}({args}) {{")
+    print(between(source, first, after))
+    print("}")
+
+wrap("begin_query", "tu_cmd_buffer *cmdbuf", query,
+     "   cmdbuf->state.active_queries++;", "   switch (pool->vk.query_type)")
+wrap("end_query", "tu_cmd_buffer *cmdbuf", query,
+     "   cmdbuf->state.active_queries--;", "   switch (pool->vk.query_type)")
+wrap("write_timestamp", "tu_cmd_buffer *cmd", query,
+     "   if (cmd->state.pass)\n      cmd->state.rp.has_queries = true;",
+     "   /* Inside a render pass, just write the timestamp")
+wrap("begin_conditional", "tu_cmd_buffer *cmd", cmd,
+     "   cmd->state.predication_active = true;",
+     "   /* Conditional rendering inside a renderpass")
+wrap("begin_renderpass", "tu_cmd_buffer *cmd", cmd,
+     "   cmd->state.rp.has_conditional_rendering |=", "   cmd->state.fdm_enabled")
+wrap("record_rendering_flags", "tu_cmd_buffer *cmd, bool suspending, bool resuming", cmd,
+     "   cmd->state.rp.has_suspend_resume |=", "\n\n")
+wrap("merge_pass", "tu_render_pass_state *dst, const tu_render_pass_state *src", cmd,
+     "   dst->has_queries |=", "   dst->has_prim_generated_query_in_rp")
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -isystem "$OUT" -isystem "$OUT/mesa/include" tests/turnip/test_tile_cull_render_area.cpp -o "$OUT/t"
+"$OUT/t"
+'''

@@ -215,6 +215,10 @@ Native build inputs
   lenzhang/UniXNU-xiaomipad8pro 1bcbbfaa, e6b67916 and f51637c9
   (tooling/metal/turnip-a830/mesa). Each patch names its origin, authors
   and what the rebase changed.
+  The render-area tile culling patch 0050 uses the T1 design from
+  Thxsry/unixnu-elden f1609a8417ad34aabbedb9244040832be232663d
+  (turnip-r41-p4-tile-cull-load-store-pred; MIT; Thxsry) as a reference
+  for reusing Mesa's geometric visibility test.
 
   Graphics linking uses the Apple Command Line Tools package locally with
   Darling e947f0d5a3c6bba27e3631d9bf0da2a9840e6894 (recorded in the
