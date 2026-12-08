@@ -1,0 +1,281 @@
+diff --git a/package/PianoA830/adreno830/A830Fence.cpp b/package/PianoA830/adreno830/A830Fence.cpp
+--- a/package/PianoA830/adreno830/A830Fence.cpp
++++ b/package/PianoA830/adreno830/A830Fence.cpp
+@@ -43,6 +43,12 @@
+ {
+     T seen=__atomic_load_n(word,__ATOMIC_RELAXED);
+     while(value>seen && !__atomic_compare_exchange_n(word,&seen,value,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
++}
++
++/* queuePass already serializes writers. The reader never clears these counters. */
++void addContentionSamples(uint64_t *counter,uint64_t count)
++{
++    if(count)__atomic_store_n(counter,__atomic_load_n(counter,__ATOMIC_RELAXED)+count,__ATOMIC_RELAXED);
+ }
+ }
+ 
+@@ -423,6 +429,10 @@
+     if(fwOver)__atomic_fetch_add(&q_fw_over_,fwOver,__ATOMIC_RELAXED);
+     if(ext)__atomic_fetch_add(&q_ext_,ext<<kSumBits|extSum,__ATOMIC_RELAXED);
+     if(extLongest)atomicMax(&q_ext_max_,extLongest);
++    addContentionSamples(&q_contention_n4_,fwOver);
++    addContentionSamples(&q_contention_rs_,rs);
++    addContentionSamples(&q_contention_ext_,ext);
++    if(polled)addContentionSamples(&q_contention_polled_,measured);
+ }
+ 
+ bool A830Fence::externalAhead(uint32_t seq,uint32_t depth,uint64_t stamped,uint64_t *ahead) const
+@@ -447,6 +457,7 @@
+ 
+ void A830Fence::queueSkip(uint32_t seq)
+ {
++    __atomic_store_n(&inflight_max_,uint64_t(0),__ATOMIC_RELAXED);
+     /* Applied by the next pass before it accounts anything: this call's, or (when an accountant is at work) its next one. */
+     __atomic_store_n(&q_skip_,seq,__ATOMIC_RELAXED);
+     __atomic_store_n(&q_skip_set_,1u,__ATOMIC_RELEASE);
+@@ -490,7 +501,9 @@
+     q.rs_jobs=uint32_t(rs>>kSumBits);
+     if(q.rs_jobs) {q.rs_avg_us=averageUs(rs);q.rs_max_us=ceilingUs(rsLongest);}
+     q.fw_jobs=uint32_t(fw>>kSumBits);
+-    if(q.fw_jobs) {q.fw_avg_us=averageUs(fw);q.fw_max_us=ceilingUs(fwLongest);}
++    /* The legacy count and maximum exchanges can land on opposite sides of an accounting pass. */
++    q.fw_peak_us=ceilingUs(fwLongest);
++    if(q.fw_jobs) {q.fw_avg_us=averageUs(fw);q.fw_max_us=q.fw_peak_us;}
+     q.fw_over4=__atomic_exchange_n(&q_fw_over_,0u,__ATOMIC_ACQ_REL);
+     q.ext_jobs=uint32_t(ext>>kSumBits);
+     q.ext_busy_us=uint32_t((a830AbsToNs(ext&kSumMask)+500)/1000);
+@@ -498,3 +511,53 @@
+     q.contexts=__atomic_exchange_n(&q_contexts_,0u,__ATOMIC_ACQ_REL);
+     *out=q;
+ }
++
++uint32_t A830Fence::retiredWatermark(void *cookie)
++{
++    const auto *fence=static_cast<A830Fence *>(cookie);
++    const uint32_t seen=fence->queueSeen(),written=fence->completed();
++    /* A CP restart may temporarily clear the fence while the accountant retains the restart watermark. */
++    return !written || int32_t(written-seen)<0?seen:written;
++}
++
++uint32_t A830Fence::inflightDepth(uint32_t issued,uint32_t retired)
++{
++    return issued && int32_t(issued-retired)>0?NativeAdrenoFenceDistance(retired,issued):0;
++}
++
++void A830Fence::noteSubmitted(void *cookie,uint32_t seq,uint32_t retired_before)
++{
++    auto *fence=static_cast<A830Fence *>(cookie);
++    /* The CP can retire both this fence and earlier ones before the doorbell returns. */
++    const uint32_t before=inflightDepth(seq,retired_before);
++    const uint32_t now=inflightDepth(seq,retiredWatermark(cookie));
++    const uint32_t depth=before>now?before:now;
++    const uint32_t submitted=depth?depth:1u;
++    uint64_t previous=__atomic_load_n(&fence->inflight_max_,__ATOMIC_RELAXED);
++    uint64_t next;
++    do {
++        const uint32_t peak=uint32_t(previous);
++        next=(uint64_t(seq)<<32)|(peak>submitted?peak:submitted);
++    } while(!__atomic_compare_exchange_n(&fence->inflight_max_,&previous,next,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED));
++}
++
++Adreno830ContentionSnapshot A830Fence::takeContention(const Adreno830StatusQueue &window)
++{
++    const uint64_t sampled=a830Now();
++    uint64_t previous=__atomic_load_n(&inflight_max_,__ATOMIC_RELAXED);
++    uint64_t next;
++    uint32_t depth;
++    /* Close the window with its live depth carried forward. Retry if issue or queueSkip changed the state. */
++    do {
++        const uint32_t issued=uint32_t(previous>>32);
++        depth=inflightDepth(issued,retiredWatermark(this));
++        next=(uint64_t(issued)<<32)|depth;
++    } while(!__atomic_compare_exchange_n(&inflight_max_,&previous,next,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED));
++    const uint32_t peak=uint32_t(previous);
++    return {sampled,
++            __atomic_load_n(&q_contention_n4_,__ATOMIC_RELAXED),
++            __atomic_load_n(&q_contention_rs_,__ATOMIC_RELAXED),
++            __atomic_load_n(&q_contention_ext_,__ATOMIC_RELAXED),
++            __atomic_load_n(&q_contention_polled_,__ATOMIC_RELAXED),
++            uint32_t((uint64_t(window.fw_peak_us)+999)/1000),depth,peak>depth?peak:depth};
++}
+diff --git a/package/PianoA830/adreno830/A830Fence.h b/package/PianoA830/adreno830/A830Fence.h
+--- a/package/PianoA830/adreno830/A830Fence.h
++++ b/package/PianoA830/adreno830/A830Fence.h
+@@ -48,6 +48,11 @@
+ 
+ class A830Irq;
+ struct Adreno830StatusQueue;
++struct Adreno830ContentionSnapshot {
++    uint64_t sample_abs_time;
++    uint64_t fw_n4_count,rs_samples,ext_samples,polled_samples;
++    uint32_t fw_max_ms,inflight_cur,inflight_max;
++};
+ enum : uint32_t {A830FenceQueueStamps=64,A830FenceQueueSlowUs=16000,A830FenceQueueFwUs=4000};
+ 
+ struct A830FenceConfig {
+@@ -103,6 +108,11 @@
+     uint32_t q_calls_=0;         /* accounting calls so far: the accountant passes again when one came during its pass */
+     uint32_t q_polled_call_=0;   /* a call came without the fence interrupt: the next pass that accounts anything marks the period */
+     uint32_t q_skip_=0,q_skip_set_=0;   /* queueSkip's seqno, applied by the next pass */
++    /* The accountant is the only writer. DCVS reads these lifetime counts independently. */
++    uint64_t q_contention_n4_=0,q_contention_rs_=0,q_contention_ext_=0,q_contention_polled_=0;
++    /* Atomic pair: latest successfully rung fence (high word) and interval peak (low word). */
++    uint64_t inflight_max_=0;
++    static uint32_t inflightDepth(uint32_t issued,uint32_t retired);
+     /* the period (relaxed atomics; takeQueue takes them) */
+     uint64_t q_sum_=0;           /* the period: measured completions << 48 | their latency sum (absolute time, 48 bits) */
+     uint64_t q_max_=0;           /* the period: longest latency (absolute time) */
+@@ -168,6 +178,11 @@
+     void stopWatchdog();
+     void startWatchdog();
+     A830WatchdogStats watchdogStats() const;
++    /* Under the ring lock: sample before a fenced doorbell and record after it succeeds. */
++    static uint32_t retiredWatermark(void *cookie);
++    static void noteSubmitted(void *cookie,uint32_t seq,uint32_t retired_before);
++    /* Once per queue take, on the DCVS thread. */
++    Adreno830ContentionSnapshot takeContention(const Adreno830StatusQueue &window);
+     /* Queue meter (4.13.5). ringStamp: NativeAdrenoRingWaiter::stamp (cookie = the fence), under the ring lock right before
+      * the barrier and WPTR write of seq: queueSubmitted(seq, now, flags) (NativeAdrenoRingSource* | NativeAdrenoRingStampContext).
+      * queueCompleted: accounts the seqnos completed since the last call, any context, never waiting (polled: they were seen
+diff --git a/package/PianoA830/adreno830/Adreno830Start.cpp b/package/PianoA830/adreno830/Adreno830Start.cpp
+--- a/package/PianoA830/adreno830/Adreno830Start.cpp
++++ b/package/PianoA830/adreno830/Adreno830Start.cpp
+@@ -2241,7 +2241,8 @@
+ #endif
+     if((r=d->fence.start(fence))!=kIOReturnSuccess)return refuse(f,A830S8StepStart,A830ReasonNoMemory,1,r,0,r);
+     /* The completion waits, and the queue meter's stamp of every fenced submission (ARCHITECTURE 4.13.5). */
+-    const NativeAdrenoRingWaiter waiter={&d->fence,A830Fence::ringWaiter,A830Fence::ringStamp};
++    const NativeAdrenoRingWaiter waiter={&d->fence,A830Fence::ringWaiter,A830Fence::ringStamp,
++        A830Fence::retiredWatermark,A830Fence::noteSubmitted};
+     d->ring.setWaiter(&waiter);
+     /* The GMU AO counter for GetTimestamp and the S8 counter comparison (1.3 #5). */
+     adreno830_status_step(A830S8StepTimer);
+@@ -2913,8 +2914,10 @@
+ {
+     Adreno830StatusQueue queue={};
+     g830.fence.takeQueue(&queue);
++    const auto contention=g830.fence.takeContention(queue);
+     adreno830_status_queue(&queue);
+     adreno830_status_meter();
++    native_adreno_publish_contention(contention);
+     if(gQualificationEnabled) {
+         const auto &s=g830.dcvs.stats();const auto &h=g830.hfi.stats();const auto &r=g830.recovery.stats();
+         qualLog("R3a COUNTERS at-us=%llu vote=%u failures=%u sent=%u ack=%u timeout=%u errors=%u stale=%u malformed=%u queuefull=%u dropped=%u drop=%08x req=%08x requested=%u/%u forceoff=%u recover=%u recoverfail=%u gbif=%u level=%u bus=%u sticky=%u reason=%u ready=%u high=%u",
+diff --git a/package/PianoA830/adreno830/Adreno830Status.h b/package/PianoA830/adreno830/Adreno830Status.h
+--- a/package/PianoA830/adreno830/Adreno830Status.h
++++ b/package/PianoA830/adreno830/Adreno830Status.h
+@@ -155,6 +155,7 @@
+     uint32_t ext_busy_us;     /* their service time in total */
+     uint32_t contexts;        /* submissions that entered a new context (a client switch, the first after a reset) */
+     uint32_t ext_max_us;      /* the longest service time of those jobs of other processes */
++    uint32_t fw_peak_us;      /* raw period peak, even if the separately taken fw_jobs count is zero */
+ };
+ /* The calls into the GPU connections since the last tick (the call meter, NativeAdrenoMeter.h, pagani-gpu-kopt bit 4; only the ramoops
+  * meter line shows them, ARCHITECTURE 8.8): the longest call of each kind as its caller saw it (every wait inside it included), the
+diff --git a/package/PianoA830/adreno830/NativeAdrenoPublish.cpp b/package/PianoA830/adreno830/NativeAdrenoPublish.cpp
+--- a/package/PianoA830/adreno830/NativeAdrenoPublish.cpp
++++ b/package/PianoA830/adreno830/NativeAdrenoPublish.cpp
+@@ -21,6 +21,9 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOUserClient.h>
+ #include <libkern/c++/OSData.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSSymbol.h>
+ #include <string.h>
+ #include <kern/thread.h>
+ #include <kern/clock.h>
+@@ -2260,6 +2263,42 @@
+     service->setProperty("Adreno830Status",data);
+     data->release();
+ }
++/* DCVS publishes one complete dictionary per queue interval, regardless of the status overlay mode.
++ * Counters are cumulative; polled_samples counts measured jobs in passes marked polled.
++ * Interval peaks and live counters are sampled independently, so events at the boundary can appear in adjacent samples.
++ * sample_abs_time is in mach absolute time units, for freshness and trace correlation. */
++extern "C" void native_adreno_publish_contention(const Adreno830ContentionSnapshot &sample)
++{
++    IOService *service=__atomic_load_n(&g.published,__ATOMIC_ACQUIRE)?g.service:nullptr;
++    if(!service)return;
++    const struct {const char *key;uint64_t value;} fields[]={
++        {"sample_abs_time",sample.sample_abs_time},
++        {"fw_max_ms",sample.fw_max_ms},
++        {"fw_n4_count",sample.fw_n4_count},
++        {"rs_samples",sample.rs_samples},
++        {"ext_samples",sample.ext_samples},
++        {"polled_samples",sample.polled_samples},
++        {"inflight_cur",sample.inflight_cur},
++        {"inflight_max",sample.inflight_max},
++    };
++    OSDictionary *data=OSDictionary::withCapacity(sizeof fields/sizeof fields[0]);
++    if(!data)return;
++    for(const auto &field:fields) {
++        OSNumber *value=OSNumber::withNumber(field.value,64);
++        const bool stored=value && data->setObject(field.key,value);
++        if(value)value->release();
++        if(!stored) {
++            data->release();
++            return;
++        }
++    }
++    const OSSymbol *sym=OSSymbol::withCString("Adreno830Contention");
++    if(sym) {
++        service->setProperty(sym,data);
++        sym->release();
++    }
++    data->release();
++}
+ /* Copies at most Adreno830StatusRowMax characters of a NUL-terminated or full-length line. */
+ static void copyRow(char row[Adreno830StatusRowBytes],const char *text,size_t capacity)
+ {
+diff --git a/package/PianoA830/adreno830/NativeAdrenoPublish.h b/package/PianoA830/adreno830/NativeAdrenoPublish.h
+--- a/package/PianoA830/adreno830/NativeAdrenoPublish.h
++++ b/package/PianoA830/adreno830/NativeAdrenoPublish.h
+@@ -15,6 +15,7 @@
+ struct NativeAdrenoRingClock;
+ struct NativeAdrenoAbiDeviceInfo;
+ struct Adreno830Status;
++struct Adreno830ContentionSnapshot;
+ class IOService;
+ class IOUserClient;
+ class IOMemoryDescriptor;
+@@ -718,6 +719,7 @@
+  * line, its Turnip-phase line, and "CLI o<opens> c<calls> s<last status> NGP <offers>/<done>/<fail>"; returns the rows
+  * filled (3), or 0 while no plugin reached the driver (the diagnostic page stays). Each row NUL-terminated, <= 66 characters. */
+ void native_adreno_publish_status(const Adreno830Status *status);
++void native_adreno_publish_contention(const Adreno830ContentionSnapshot &sample);
+ unsigned native_adreno_report_rows(char rows[3][68]);
+ #ifdef ADRENO830_MACOS
+ /* UniXNU-piano (docs/power.md "Idle wakeups by driver"): the render server's mailbox server's pace (board/PianoGpuIdle.h): poll keeps
+diff --git a/package/PianoA830/adreno830/NativeAdrenoRing.cpp b/package/PianoA830/adreno830/NativeAdrenoRing.cpp
+--- a/package/PianoA830/adreno830/NativeAdrenoRing.cpp
++++ b/package/PianoA830/adreno830/NativeAdrenoRing.cpp
+@@ -359,6 +359,7 @@
+         if(kind!=RingFenceNone && waiter_.stamp)
+             waiter_.stamp(waiter_.cookie,seq,(source&NativeAdrenoRingSourceMask)|(reset?NativeAdrenoRingStampContext:0u));
+         if(io_.barrier(io_.cookie)) {status=poison();break;}   /* dsb: every ring word lands before the CP sees WPTR */
++        const uint32_t retired_before=kind!=RingFenceNone && waiter_.issued && waiter_.retired?waiter_.retired(waiter_.cookie):seq;
+         if((status=writeWptr(end)))break;
+         next_=end;++submissions_;
+         if(kind==RingFenceNone)*fence=end;
+@@ -372,6 +373,7 @@
+             *fence=seq;
+             if(reset)reset_pending_=false;
+         }
++        if(kind!=RingFenceNone && waiter_.issued)waiter_.issued(waiter_.cookie,seq,retired_before);
+     } while(false);
+     leave();
+     return status;
+diff --git a/package/PianoA830/adreno830/NativeAdrenoRing.h b/package/PianoA830/adreno830/NativeAdrenoRing.h
+--- a/package/PianoA830/adreno830/NativeAdrenoRing.h
++++ b/package/PianoA830/adreno830/NativeAdrenoRing.h
+@@ -64,6 +64,9 @@
+     void *cookie;
+     IOReturn (*wait)(void *,uint32_t fence,uint32_t timeout_us,uint32_t *observed);
+     void (*stamp)(void *,uint32_t fence,uint32_t flags);
++    /* Optional and nonblocking, under the ring lock, around a fenced doorbell (including replay). */
++    uint32_t (*retired)(void *)=nullptr;
++    void (*issued)(void *,uint32_t fence,uint32_t retired_before)=nullptr;
+ };
+ /* The ring lock (ARCHITECTURE 5.4, M10): serializes submissions, kick and recover between user clients and the recovery
+  * thread; may sleep. Without one the callers serialize every method. Waits never take it. */
